@@ -6,6 +6,10 @@ on:
     tags: ['v*']
   workflow_dispatch:
 
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 permissions:
   contents: write
 
@@ -13,9 +17,10 @@ jobs:
   build-windows:
     name: Windows (x64 MSVC)
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Build CatCursor.exe (MSVC C++20)
         shell: pwsh
@@ -28,26 +33,46 @@ jobs:
           if (Test-Path .\test.log) { Get-Content .\test.log }
           if ($proc.ExitCode -ne 0) { exit $proc.ExitCode }
 
-      - name: Package CatCursor-Windows-x64.zip
+      - name: Package CatCursor-Windows-x64.zip (UTF-8 filenames)
         shell: pwsh
         run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
           New-Item -ItemType Directory -Force -Path dist_win | Out-Null
           Copy-Item .\CatCursor.exe, .\恢复系统指针.bat, .\LICENSE dist_win\
-          Compress-Archive -Path dist_win\* -DestinationPath CatCursor-Windows-x64.zip -Force
-          Get-Item CatCursor-Windows-x64.zip
+          $zipPath = Join-Path (Get-Location).Path 'CatCursor-Windows-x64.zip'
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            (Resolve-Path .\dist_win).Path,
+            $zipPath,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $false,
+            [System.Text.Encoding]::UTF8
+          )
+          $za = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+          try {
+            $names = @($za.Entries | ForEach-Object { $_.FullName })
+            $names | ForEach-Object { Write-Host "ZIP entry: $_" }
+            if ($names -notcontains '恢复系统指针.bat') {
+              throw 'UTF-8 filename verification failed for 恢复系统指针.bat'
+            }
+          } finally {
+            $za.Dispose()
+          }
+          Get-Item $zipPath
 
       - name: Upload Windows artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: CatCursor-Windows-x64
           path: CatCursor-Windows-x64.zip
 
   build-macos:
     name: macOS Universal (Intel + Apple Silicon)
-    runs-on: macos-latest
+    runs-on: macos-15
+    timeout-minutes: 20
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Build & sign Universal CatCursor.app
         run: |
@@ -77,7 +102,7 @@ jobs:
           test -f build_mac/ci_cursors.png
 
       - name: Upload macOS artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: CatCursor-macOS-Universal
           path: dist_mac/CatCursor-macOS-Universal.zip
@@ -87,12 +112,13 @@ jobs:
     needs: [build-windows, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
