@@ -1553,10 +1553,15 @@ private:
         double i = CatPose::wrap(q_);
         constexpr double I = -1.35, E = -0.5;
         auto penalty = [&](double D) {
-            double u = toScrX(wq(RA_.x) - oA_ * std::sin(D));
-            double k = toScrY(Bq(RA_.y) - oA_ * std::cos(D));
+            double sn = std::sin(D), cs = std::cos(D);
+            double u = toScrX(wq(RA_.x) - oA_ * sn);
+            double k = toScrY(Bq(RA_.y) - oA_ * cs);
             double px = std::max({0.0, 20.0 - u / GA_, u / GA_ - (PA_ / GA_ - 20.0)});
-            return 0.06 * px + ((k > 60.0 * GA_ && k < Uq_) ? 0.0 : 50.0);
+            // Avoid parking directly below the cursor facing straight North (cos < -0.35, |sin| < 0.75),
+            // where the cat's 2.5D projected torso & head rise directly over the cursor hotspot.
+            double northCover = std::max(0.0, (-cs - 0.35) / 0.65) *
+                                std::max(0.0, (0.75 - std::fabs(sn)) / 0.75);
+            return 0.06 * px + 18.0 * northCover + ((k > 60.0 * GA_ && k < Uq_) ? 0.0 : 50.0);
         };
         if (i > I && i < E && penalty(i) == 0.0) return i;
         double bestU = i, bestCost = 1e9;

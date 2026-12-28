@@ -7,7 +7,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
+#include <cwchar>
 #include <functional>
 #include <string>
 #include <vector>
@@ -29,6 +31,7 @@ public:
     struct State {
         int coat = 2;              // 0=Black, 1=Orange, 2=Calico, 3=Jianzhou
         int sizeVal = 78;          // 55, 78, 116
+        int opacityPct = 100;      // 20..100 continuous global opacity ceiling
         int cursorStyle = 0;       // 0=CatnipWand, 1=Native, 2=CatnipStatic, 3=LaserDot
         int yarnMode = 1;          // 0=Always, 1=HideOnFileDrag, 2=Disabled
         int fpsCap = 0;            // 0=Auto, 60, 30
@@ -44,12 +47,14 @@ public:
         double liveFps = 0.0;
     };
 
-    using ActionCallback = std::function<void(UINT cmdId, bool closeAfter)>;
-    using StateGetter    = std::function<State()>;
+    using ActionCallback  = std::function<void(UINT cmdId, bool closeAfter)>;
+    using OpacityCallback = std::function<void(int pct, bool saveNow)>;
+    using StateGetter     = std::function<State()>;
 
     struct CmdIds {
         UINT coatBlack, coatOrange, coatCalico, coatJianzhou;
         UINT sizeSmall, sizeMedium, sizeLarge;
+        UINT opacityReset;
         UINT curCatnip, curCatnipStatic, curLaserDot, curNative;
         UINT yarnHideFile, yarnAlways, yarnOff;
         UINT fpsAuto, fps60, fps30;
@@ -108,14 +113,34 @@ public:
         return false;
     }
 
+    bool getSubSliderPoint(double frac01, int& outX, int& outY) const {
+        for (const auto& it : subItems_) {
+            if (it.kind == RowKind::Slider) {
+                double tx0 = it.x + 12.0;
+                double tx1 = it.x + it.w - 50.0;
+                double dipX = tx0 + std::clamp(frac01, 0.0, 1.0) * (tx1 - tx0);
+                outX = static_cast<int>(std::lround(dipX * dpi_));
+                outY = static_cast<int>(std::lround((it.y + it.h * 0.5) * dpi_));
+                return true;
+            }
+        }
+        return false;
+    }
+
     void close() {
         bool wasOpen = (mainSurf_.hwnd != nullptr || subSurf_.hwnd != nullptr);
+        if (wasOpen && opacityDirty_ && onOpacity_) {
+            opacityDirty_ = false;
+            int finalOp = getState_ ? getState_().opacityPct : 100;
+            onOpacity_(finalOp, true);
+        }
         closeSubmenu();
         destroySurface(mainSurf_);
         releaseSharedResources();
         mainHover_ = -1;
         mainPressed_ = -1;
         openSubIdx_ = -1;
+        opacityDirty_ = false;
         mainTrackingLeave_ = false;
         useNativeAcrylic_ = false;
         if (wasOpen) {
@@ -136,13 +161,15 @@ public:
 
     bool open(HINSTANCE hInst, POINT anchorPt, const RECT& workRect, double dpiScale,
               const CmdIds& ids, StateGetter getter, ActionCallback onAction, bool excludeCapture,
-              bool showVisible = true) {
+              bool showVisible = true, OpacityCallback onOpacity = nullptr) {
         close();
         dismissedByTrayMs_ = 0;
         hInst_ = hInst;
         ids_ = ids;
         getState_ = std::move(getter);
         onAction_ = std::move(onAction);
+        onOpacity_ = std::move(onOpacity);
+        opacityDirty_ = false;
         excludeCapture_ = excludeCapture;
         showVisible_ = showVisible;
         workRect_ = workRect;
@@ -340,13 +367,15 @@ private:
         Submenu,
         Toggle,
         Radio,
-        Action
+        Action,
+        Slider
     };
 
     enum class IconId {
         None = 0,
         Cat,
         Size,
+        Opacity,
         Cursor,
         Yarn,
         Fps,
@@ -508,6 +537,14 @@ private:
                 return 0;
             case WM_CAPTURECHANGED:
                 if (isSub) {
+                    if (subDraggingSlider_) {
+                        subDraggingSlider_ = false;
+                        if (opacityDirty_ && onOpacity_) {
+                            opacityDirty_ = false;
+                            int curOp = getState_ ? getState_().opacityPct : 100;
+                            onOpacity_(curOp, true);
+                        }
+                    }
                     if (subPressed_ != -1) {
                         subPressed_ = -1;
                         if (isSubOpen()) renderSubAndPresent();
@@ -535,6 +572,13 @@ private:
                 double dx = static_cast<short>(LOWORD(lp)) / dpi_;
                 double dy = static_cast<short>(HIWORD(lp)) / dpi_;
                 if (isSub) {
+                    if (subDraggingSlider_ && subPressed_ >= 0 && subPressed_ < static_cast<int>(subItems_.size())) {
+                        int pct = opacityFromSliderX(subItems_[subPressed_], dx);
+                        opacityDirty_ = true;
+                        if (onOpacity_) onOpacity_(pct, false);
+                        renderSubAndPresent();
+                        return 0;
+                    }
                     int idx = hitTest(subItems_, dx, dy);
                     if (idx != subHover_) {
                         subHover_ = idx;
@@ -571,7 +615,7 @@ private:
             case WM_MOUSELEAVE:
                 if (isSub) {
                     subTrackingLeave_ = false;
-                    if (subHover_ != -1 || subPressed_ != -1) {
+                    if (!subDraggingSlider_ && (subHover_ != -1 || subPressed_ != -1)) {
                         subHover_ = -1;
                         subPressed_ = -1;
                         if (isSubOpen()) renderSubAndPresent();
@@ -595,6 +639,12 @@ private:
                     if (idx >= 0) {
                         subPressed_ = idx;
                         SetCapture(hwnd);
+                        if (subItems_[idx].kind == RowKind::Slider) {
+                            subDraggingSlider_ = true;
+                            int pct = opacityFromSliderX(subItems_[idx], dx);
+                            opacityDirty_ = true;
+                            if (onOpacity_) onOpacity_(pct, false);
+                        }
                         renderSubAndPresent();
                     }
                 } else {
@@ -622,6 +672,19 @@ private:
                 double dx = static_cast<short>(LOWORD(lp)) / dpi_;
                 double dy = static_cast<short>(HIWORD(lp)) / dpi_;
                 if (isSub) {
+                    if (subDraggingSlider_) {
+                        int sliderIdx = subPressed_;
+                        subDraggingSlider_ = false;
+                        subPressed_ = -1;
+                        if (GetCapture() == hwnd) ReleaseCapture();
+                        if (sliderIdx >= 0 && sliderIdx < static_cast<int>(subItems_.size())) {
+                            int pct = opacityFromSliderX(subItems_[sliderIdx], dx);
+                            opacityDirty_ = false;
+                            if (onOpacity_) onOpacity_(pct, true);
+                        }
+                        if (isSubOpen()) renderSubAndPresent();
+                        return 0;
+                    }
                     int wasPressed = subPressed_;
                     subPressed_ = -1;
                     if (GetCapture() == hwnd) ReleaseCapture();
@@ -714,11 +777,12 @@ private:
         };
 
         // Group 1: Appearance & Behavior submenus (exact TranslucentTB hierarchy)
-        addRow(RowKind::Submenu, IconId::Cat,    0, 0, 0, false, L"猫咪花色",   L"Cat Coat");
-        addRow(RowKind::Submenu, IconId::Size,   0, 0, 1, false, L"猫咪尺寸",   L"Cat Size");
-        addRow(RowKind::Submenu, IconId::Cursor, 0, 0, 2, false, L"指针样式",   L"Cursor Style");
-        addRow(RowKind::Submenu, IconId::Yarn,   0, 0, 3, false, L"拖动毛线球", L"Drag Yarn Ball");
-        addRow(RowKind::Submenu, IconId::Fps,    0, 0, 4, false, L"刷新率上限", L"Frame Rate Cap");
+        addRow(RowKind::Submenu, IconId::Cat,     0, 0, 0, false, L"猫咪花色",   L"Cat Coat");
+        addRow(RowKind::Submenu, IconId::Size,    0, 0, 1, false, L"猫咪尺寸",   L"Cat Size");
+        addRow(RowKind::Submenu, IconId::Opacity, 0, 0, 6, false, L"全局透明度", L"Opacity");
+        addRow(RowKind::Submenu, IconId::Cursor,  0, 0, 2, false, L"指针样式",   L"Cursor Style");
+        addRow(RowKind::Submenu, IconId::Yarn,    0, 0, 3, false, L"拖动毛线球", L"Drag Yarn Ball");
+        addRow(RowKind::Submenu, IconId::Fps,     0, 0, 4, false, L"刷新率上限", L"Frame Rate Cap");
 
         addDiv();
 
@@ -799,6 +863,22 @@ private:
                     {ids_.langEn,   2, L"English",  L"English"},
                 };
                 break;
+            case 6: { // Global Opacity (20%..100% live Fluent slider + Reset to 100%)
+                subCardW_ = 208.0;
+                const double ox = padDip_;
+                const double oy = padDip_;
+                const double itemX = ox + PAD_H;
+                const double itemW = subCardW_ - PAD_H * 2.0;
+                double y = oy + PAD_V;
+                subItems_.push_back({itemX, y, itemW, 34.0, RowKind::Slider, IconId::None, 0, 0, 6, false, L"", L""});
+                y += 34.0;
+                subDividers_.push_back(y + 4.0);
+                y += 9.0;
+                subItems_.push_back({itemX, y, itemW, ROW_H, RowKind::Radio, IconId::None, ids_.opacityReset, 100, 6, true, L"恢复默认 (100%)", L"Reset to 100%"});
+                y += ROW_H + PAD_V;
+                subCardH_ = y - oy;
+                return;
+            }
             default:
                 break;
         }
@@ -819,12 +899,20 @@ private:
     }
 
     void closeSubmenu() {
+        subDraggingSlider_ = false;
         destroySurface(subSurf_);
         subItems_.clear();
         subDividers_.clear();
         subHover_ = -1;
         subPressed_ = -1;
         subTrackingLeave_ = false;
+    }
+
+    static int opacityFromSliderX(const MenuRow& it, double dipX) {
+        double tx0 = it.x + 12.0;
+        double tx1 = it.x + it.w - 50.0;
+        double frac = std::clamp((dipX - tx0) / std::max(1.0, tx1 - tx0), 0.0, 1.0);
+        return std::clamp(static_cast<int>(std::lround(20.0 + frac * 80.0)), 20, 100);
     }
 
     void openSubmenu(int subIdx, int parentRowIdx) {
@@ -1116,6 +1204,7 @@ private:
                 case 3: return st.yarnMode == it.val;
                 case 4: return st.fpsCap == it.val;
                 case 5: return st.langMode == it.val;
+                case 6: return st.opacityPct == it.val;
             }
         }
         return false;
@@ -1153,6 +1242,15 @@ private:
                 c.moveTo(cx + 0.8, cy - 4.5); c.lineTo(cx + 4.5, cy - 4.5); c.lineTo(cx + 4.5, cy - 0.8);
                 c.moveTo(cx - 0.8, cy + 4.5); c.lineTo(cx - 4.5, cy + 4.5); c.lineTo(cx - 4.5, cy + 0.8);
                 c.stroke();
+                break;
+            }
+            case IconId::Opacity: {
+                // Minimalist half-filled circle (Fluent contrast/opacity glyph)
+                c.beginPath(); c.arc(cx, cy, 5.2, 0.0, TAU); c.stroke();
+                c.beginPath();
+                c.arc(cx, cy, 5.0, -PI * 0.5, PI * 0.5);
+                c.closePath();
+                c.fill();
                 break;
             }
             case IconId::Cursor: {
@@ -1311,6 +1409,47 @@ private:
         const double gutterW = isSub ? 28.0 : 34.0;
         for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
             const auto& it = rows[i];
+            if (it.kind == RowKind::Slider) {
+                int pct = std::clamp(st.opacityPct, 20, 100);
+                double frac = static_cast<double>(pct - 20) / 80.0;
+                double tx0 = it.x + 12.0;
+                double tx1 = it.x + it.w - 50.0;
+                double trackY = it.y + it.h * 0.5;
+                double thumbX = tx0 + frac * (tx1 - tx0);
+                bool activeSlider = (subDraggingSlider_ && i == pressedIdx) || (i == hoverIdx);
+
+                const RGBA colTrack  = darkTheme_ ? RGBA::fromFloatAlpha(255, 255, 255, 0.24) : RGBA::fromFloatAlpha(0, 0, 0, 0.20);
+                const RGBA colAccent = darkTheme_ ? RGBA::fromHex(0x60CDFF) : RGBA::fromHex(0x0067C0);
+                const RGBA colThumbOuter = darkTheme_ ? RGBA::fromHex(0x454548) : RGBA::fromHex(0xFFFFFF);
+                const RGBA colThumbEdge  = darkTheme_ ? RGBA::fromFloatAlpha(255, 255, 255, 0.16) : RGBA::fromFloatAlpha(0, 0, 0, 0.18);
+
+                // Unfilled track pill
+                traceRoundRect(c, tx0, trackY - 1.7, tx1 - tx0, 3.4, 1.7);
+                c.setFillStyle(colTrack);
+                c.fill();
+
+                // Filled accent track
+                if (thumbX > tx0 + 1.0) {
+                    traceRoundRect(c, tx0, trackY - 1.7, thumbX - tx0, 3.4, 1.7);
+                    c.setFillStyle(colAccent);
+                    c.fill();
+                }
+
+                // Win11 Fluent thumb (outer circle + border + accent inner dot)
+                double outerR = subDraggingSlider_ ? 7.0 : 6.6;
+                double innerR = subDraggingSlider_ ? 4.4 : (activeSlider ? 4.0 : 3.4);
+                c.beginPath(); c.arc(thumbX, trackY, outerR, 0.0, TAU);
+                c.setFillStyle(colThumbOuter); c.fill();
+                c.setStrokeStyle(colThumbEdge); c.setLineWidth(0.9); c.stroke();
+                c.beginPath(); c.arc(thumbX, trackY, innerR, 0.0, TAU);
+                c.setFillStyle(colAccent); c.fill();
+
+                wchar_t pctBuf[16]{};
+                swprintf_s(pctBuf, L"%d%%", pct);
+                drawTextAA(sf, pctBuf, tx1 + 6.0, it.y, 40.0, it.h, colText, DT_RIGHT);
+                continue;
+            }
+
             bool openParent = (!isSub && it.kind == RowKind::Submenu && it.subIdx == openSubIdx_);
             bool hovered = (i == hoverIdx) || openParent;
             bool pressed = (i == pressedIdx);
@@ -1387,10 +1526,13 @@ private:
     CmdIds ids_{};
     StateGetter getState_;
     ActionCallback onAction_;
+    OpacityCallback onOpacity_;
     RECT workRect_{};
     bool excludeCapture_ = false;
     bool useNativeAcrylic_ = false;
     bool showVisible_ = true;
+    bool subDraggingSlider_ = false;
+    bool opacityDirty_ = false;
 
     double dpi_ = 1.0;
     double padDip_ = 0.0;

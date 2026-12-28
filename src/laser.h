@@ -1,7 +1,9 @@
 #pragma once
 
 #include "canvas2d.h"
+#ifdef _WIN32
 #include <windows.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -22,6 +24,7 @@ enum class CursorStyle : int {
 // - Matching flat-sticker resize arrows (NWSE/NESW/WE/NS/ALL) so window borders stay crisp & easy to grab!
 class LaserCursor {
 public:
+#ifdef _WIN32
     // Regular interactive cursor slots replaced with the cat wand or laser dot
     static constexpr std::array<DWORD, 9> NORMAL_CURSOR_IDS = {
         32512, 32513, 32514, 32515, 32516,
@@ -41,6 +44,7 @@ public:
     static constexpr std::array<DWORD, 3> BEND_CURSOR_IDS = {
         32512, 32513, 32649
     };
+#endif
 
     // Quantized 2D bend grid: qx in [-3..+3] (7 levels), qy in [-1..+1] (3 levels) -> 21 states max (~190 KB)
     static constexpr int QX_HALF = 3;
@@ -55,10 +59,12 @@ public:
     static constexpr double HOT_X = ANCHOR_X - 1.4; // 9.1
     static constexpr double HOT_Y = ANCHOR_Y - 1.3; // 4.7
 
+#ifdef _WIN32
     // SPI_SETCURSORS reloads the user's cursor scheme cleanly without touching registry.
     static bool restore() {
         return SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0) != FALSE;
     }
+#endif
 
     // Renders the green wire cat teaser wand with 2D bend (bx, by) in [-1, +1] x [-1, +1].
     // bx < 0 bends left, bx > 0 bends right; by < 0 bends up, by > 0 bends down.
@@ -385,6 +391,7 @@ public:
         c.restore();
     }
 
+#ifdef _WIN32
     static int cursorSizeForDpi(double dpiScale) {
         using GetSystemMetricsForDpiFn = int(WINAPI*)(int, UINT);
         static GetSystemMetricsForDpiFn fn = []() -> GetSystemMetricsForDpiFn {
@@ -601,6 +608,7 @@ private:
             drawResizeArrow(c, 0.0, 0.0, sc, kind, laserRed);
         });
     }
+#endif // _WIN32
 };
 
 } // namespace cat

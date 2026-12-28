@@ -69,6 +69,7 @@ constexpr UINT IDM_YARN_OFF          = 1042;
 constexpr UINT IDM_LANG_AUTO         = 1045;
 constexpr UINT IDM_LANG_ZH           = 1046;
 constexpr UINT IDM_LANG_EN           = 1047;
+constexpr UINT IDM_OPACITY_RESET     = 1050;
 constexpr UINT IDM_TOGGLE            = 1020;
 constexpr UINT IDM_EXIT              = 1021;
 
@@ -534,13 +535,59 @@ bool isSystemBusyCursor() {
 }
 
 // Fast O(1) check whether the OS cursor is currently the text-selection I-beam (IDC_IBEAM).
-// Works in both native and custom SetSystemCursor modes since OCR_IBEAM keeps its distinct shared handle!
-bool isSystemTextCursor() {
+// Also preserves text state while Windows' default "Hide pointer while typing" temporarily clears CURSOR_SHOWING.
+bool isSystemTextCursor(bool typingActive = false) {
     CURSORINFO ci{};
     ci.cbSize = sizeof(ci);
-    if (!GetCursorInfo(&ci) || !(ci.flags & CURSOR_SHOWING) || !ci.hCursor) return false;
+    if (!GetCursorInfo(&ci) || !ci.hCursor) return false;
+    if (!(ci.flags & CURSOR_SHOWING) && !typingActive) return false;
     HCURSOR hBeam = LoadCursorW(nullptr, IDC_IBEAM);
     return (hBeam != nullptr && ci.hCursor == hBeam);
+}
+
+struct WinImeRect {
+    bool visible = false;
+    HWND hwnd = nullptr;
+    RECT rc{};
+};
+
+// Lightweight check for visible 3rd-party / TSF IME candidate windows on Windows (only called while typing).
+WinImeRect findVisibleImeCandidateRect() {
+    struct Ctx { WinImeRect res; } ctx{};
+    EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<Ctx*>(lp);
+        if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) return TRUE;
+        RECT r{};
+        if (!GetWindowRect(hwnd, &r)) return TRUE;
+        int w = r.right - r.left;
+        int h = r.bottom - r.top;
+        if (w < 28 || h < 16 || w > 1800 || h > 640) return TRUE;
+
+        wchar_t cls[128]{};
+        int n = GetClassNameW(hwnd, cls, static_cast<int>(std::size(cls)));
+        if (n <= 0) return TRUE;
+        bool isIme = (wcsstr(cls, L"Candidate") != nullptr ||
+                      wcsstr(cls, L"SoPY_Comp") != nullptr ||
+                      wcsstr(cls, L"WeType") != nullptr ||
+                      wcsstr(cls, L"Weasel") != nullptr ||
+                      wcsstr(cls, L"iFlyIME") != nullptr ||
+                      wcsstr(cls, L"QQPinyin") != nullptr ||
+                      wcsstr(cls, L"BaiduIME") != nullptr ||
+                      wcsstr(cls, L"MSCTFIME") != nullptr);
+        if (isIme) {
+            c->res.visible = true;
+            c->res.hwnd = hwnd;
+            c->res.rc = r;
+            return FALSE;
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&ctx));
+    return ctx.res;
+}
+
+inline bool rectsOverlapPad(const RECT& a, const RECT& b, int pad) {
+    return (a.left - pad < b.right) && (a.right + pad > b.left) &&
+           (a.top - pad < b.bottom) && (a.bottom + pad > b.top);
 }
 
 // True when Windows is inside a modal window resize/move loop (zero cross-process messages!)
@@ -654,6 +701,7 @@ struct App {
     // Settings
     cat::CatCoat coat = cat::CatCoat::Calico;
     int sizeVal = 78; // 55, 78, 116
+    int opacityPct = 100; // 20..100 continuous global opacity ceiling
     int fpsCap = 0;   // 0 = auto (up to monitor Hz, adaptive 30Hz calm), 60, 30
     cat::CursorStyle cursorStyle = cat::CursorStyle::CatnipWand;
     YarnMode yarnMode = YarnMode::HideOnFileDrag;
@@ -683,6 +731,9 @@ struct App {
     double textHoverSinceMs = 0.0;
     double textLeftSinceMs = 0.0;
     bool textHoverActive = false;
+    bool typingActive = false;
+    std::atomic<DWORD> lastMouseInputTick{0};
+    WinImeRect activeIme{};
     double catAlpha = 255.0;
     double catAlphaTarget = 255.0;
     bool prevCtrlCopyDown = false;
@@ -809,6 +860,11 @@ struct App {
         if (f >> lm && (lm >= 0 && lm <= 2)) {
             langMode = static_cast<LangMode>(lm);
         }
+        int op = 100;
+        if (f >> op && (op >= 20 && op <= 100)) {
+            opacityPct = op;
+        }
+        catAlpha = catAlphaTarget = 255.0 * (opacityPct / 100.0);
         return true;
     }
 
@@ -822,7 +878,8 @@ struct App {
           << (hideFromCapture ? 1 : 0) << "\n"
           << (funAnimations ? 1 : 0) << "\n"
           << (fadeOnTextSelect ? 1 : 0) << "\n"
-          << static_cast<int>(langMode) << "\n";
+          << static_cast<int>(langMode) << "\n"
+          << opacityPct << "\n";
         f.flush();
         return f.good();
     }
@@ -859,6 +916,8 @@ struct App {
         if (readDword(L"FunAnimations", v) && v <= 1) { funAnimations = (v != 0); anyLoaded = true; }
         if (readDword(L"FadeOnTextSelect", v) && v <= 1) { fadeOnTextSelect = (v != 0); anyLoaded = true; }
         if (readDword(L"Language", v) && v <= 2) { langMode = static_cast<LangMode>(v); anyLoaded = true; }
+        if (readDword(L"OpacityPct", v) && v >= 20 && v <= 100) { opacityPct = static_cast<int>(v); anyLoaded = true; }
+        catAlpha = catAlphaTarget = 255.0 * (opacityPct / 100.0);
         RegCloseKey(key);
         return anyLoaded;
     }
@@ -888,6 +947,7 @@ struct App {
         writeDword(L"FunAnimations", funAnimations ? 1u : 0u);
         writeDword(L"FadeOnTextSelect", fadeOnTextSelect ? 1u : 0u);
         writeDword(L"Language", static_cast<DWORD>(langMode));
+        writeDword(L"OpacityPct", static_cast<DWORD>(opacityPct));
         RegCloseKey(key);
         return ok;
     }
@@ -1052,6 +1112,7 @@ struct App {
         return {
             IDM_COAT_BLACK, IDM_COAT_ORANGE, IDM_COAT_CALICO, IDM_COAT_JIANZHOU,
             IDM_SIZE_SMALL, IDM_SIZE_MEDIUM, IDM_SIZE_LARGE,
+            IDM_OPACITY_RESET,
             IDM_CUR_CATNIP, IDM_CUR_CATNIP_STATIC, IDM_CUR_LASER_DOT, IDM_CUR_NATIVE,
             IDM_YARN_HIDE_FILE, IDM_YARN_ALWAYS, IDM_YARN_OFF,
             IDM_FPS_AUTO, IDM_FPS_60, IDM_FPS_30,
@@ -1065,6 +1126,7 @@ struct App {
         cat::LiquidGlassMenu::State st;
         st.coat = static_cast<int>(coat);
         st.sizeVal = sizeVal;
+        st.opacityPct = opacityPct;
         st.cursorStyle = static_cast<int>(cursorStyle);
         st.yarnMode = static_cast<int>(yarnMode);
         st.fpsCap = fpsCap;
@@ -1090,6 +1152,12 @@ struct App {
             case IDM_SIZE_SMALL:  sizeVal = 55;  updateSpriteSizes(); savePrefs(); redrawNow = true; break;
             case IDM_SIZE_MEDIUM: sizeVal = 78;  updateSpriteSizes(); savePrefs(); redrawNow = true; break;
             case IDM_SIZE_LARGE:  sizeVal = 116; updateSpriteSizes(); savePrefs(); redrawNow = true; break;
+            case IDM_OPACITY_RESET:
+                opacityPct = 100;
+                catAlpha = catAlphaTarget = 255.0;
+                savePrefs();
+                redrawNow = true;
+                break;
             case IDM_FPS_AUTO:    fpsCap = 0;    savePrefs(); break;
             case IDM_FPS_60:      fpsCap = 60;   savePrefs(); break;
             case IDM_FPS_30:      fpsCap = 30;   savePrefs(); break;
@@ -1165,7 +1233,8 @@ struct App {
                 if (!fadeOnTextSelect) {
                     textHoverActive = false;
                     textSelecting = false;
-                    catAlphaTarget = 255.0;
+                    typingActive = false;
+                    catAlphaTarget = 255.0 * (std::clamp(opacityPct, 20, 100) / 100.0);
                 }
                 savePrefs();
                 redrawNow = true;
@@ -1218,7 +1287,17 @@ struct App {
             hInst, pt, menuWork, menuDpi, makeTrayCmdIds(),
             [this]() { return getTrayMenuState(); },
             [this](UINT cmdId, bool /*closeAfter*/) { handleCommand(cmdId); },
-            hideFromCapture);
+            hideFromCapture, true,
+            [this](int pct, bool saveNow) {
+                opacityPct = std::clamp(pct, 20, 100);
+                catAlpha = catAlphaTarget = 255.0 * (opacityPct / 100.0);
+                if (saveNow) savePrefs();
+                if (!suspended && !closing) {
+                    double now = nowMs();
+                    renderFrame(now);
+                    armNextTimer(now);
+                }
+            });
     }
 
     void updateSpriteSizes() {
@@ -1465,6 +1544,7 @@ struct App {
             double dipY = (ev.pt.y - monRect.top) / dpiScale;
             ensureController(dipX, dipY, now);
             lastMoveMs = now;
+            lastMouseInputTick.store(GetTickCount(), std::memory_order_relaxed);
             switch (ev.msg) {
                 case WM_LBUTTONDOWN:
                     hasOrigin = true;
@@ -1593,6 +1673,7 @@ struct App {
             hasPrevPt = true;
             prevPt = pt;
             lastMoveMs = now;
+            lastMouseInputTick.store(GetTickCount(), std::memory_order_relaxed);
             updateMonitorFor(pt);
             double dipX = (pt.x - monRect.left) / dpiScale;
             double dipY = (pt.y - monRect.top) / dpiScale;
@@ -1700,33 +1781,82 @@ struct App {
         rig.draw(ctx, p.pose, opts);
         ctx.restore();
 
-        // Low-frequency (80ms) OS I-beam text cursor check -> smooth hardware-alpha fade so cat never obscures text!
-        if (!selfTest && fadeOnTextSelect && (now - lastTextPollMs >= 80.0)) {
+        // Low-frequency (80ms) I-beam + zero-hook typing & 3rd-party IME candidate window check
+        if (!selfTest && (now - lastTextPollMs >= 80.0)) {
             lastTextPollMs = now;
-            if (isSystemTextCursor()) {
-                textLeftSinceMs = 0.0;
-                if (textHoverSinceMs == 0.0) textHoverSinceMs = now;
-                if (now - textHoverSinceMs >= 160.0) textHoverActive = true;
-            } else {
-                textHoverSinceMs = 0.0;
-                if (textHoverActive) {
-                    if (textLeftSinceMs == 0.0) textLeftSinceMs = now;
-                    if (now - textLeftSinceMs >= 240.0) textHoverActive = false;
+
+            // Detect keyboard typing without any keyboard hook via GetLastInputInfo vs lastMouseInputTick
+            LASTINPUTINFO lii{};
+            lii.cbSize = sizeof(lii);
+            if (GetLastInputInfo(&lii)) {
+                DWORD nowTick = GetTickCount();
+                DWORD mouseTick = lastMouseInputTick.load(std::memory_order_relaxed);
+                DWORD sinceInput = nowTick - lii.dwTime;
+                DWORD sinceMouse = nowTick - mouseTick;
+                bool recentNonMouseInput = (sinceInput < 1400u) && (sinceMouse > 160u) &&
+                                           (static_cast<LONG>(lii.dwTime - mouseTick) > 80);
+                typingActive = recentNonMouseInput;
+                if (typingActive || activeIme.visible) {
+                    activeIme = findVisibleImeCandidateRect();
+                    if (activeIme.visible && activeIme.hwnd && IsWindow(activeIme.hwnd) &&
+                        (GetWindowLongW(activeIme.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
+                        catWin.placeBehind(activeIme.hwnd);
+                    }
                 }
+            } else {
+                typingActive = false;
+                activeIme = {};
+            }
+
+            if (fadeOnTextSelect) {
+                if (isSystemTextCursor(typingActive)) {
+                    textLeftSinceMs = 0.0;
+                    if (textHoverSinceMs == 0.0) textHoverSinceMs = now;
+                    if (now - textHoverSinceMs >= 160.0) textHoverActive = true;
+                } else {
+                    textHoverSinceMs = 0.0;
+                    if (textHoverActive) {
+                        if (textLeftSinceMs == 0.0) textLeftSinceMs = now;
+                        if (now - textLeftSinceMs >= 240.0) textHoverActive = false;
+                    }
+                }
+            } else {
+                textHoverSinceMs = textLeftSinceMs = 0.0;
+                textHoverActive = false;
+                textSelecting = false;
             }
         } else if (!fadeOnTextSelect) {
             textHoverSinceMs = textLeftSinceMs = 0.0;
             textHoverActive = false;
             textSelecting = false;
         }
-        catAlphaTarget = !fadeOnTextSelect ? 255.0
-                       : textSelecting     ? 58.0   // ~23% opacity during active text drag-selection
-                       : textHoverActive   ? 125.0  // ~49% gentle translucent while hovering/typing in text
-                                           : 255.0;
-        double alphaTau = textSelecting ? 0.045 : 0.085;
+
+        // Check whether a visible IME candidate box overlaps the cat body in physical screen pixels
+        bool imeOverlapCat = false;
+        if (!selfTest && activeIme.visible) {
+            int catPhysX = monRect.left + static_cast<int>(std::lround(p.x * dpiScale));
+            int catPhysY = monRect.top  + static_cast<int>(std::lround(p.y * dpiScale));
+            RECT catBodyRc{
+                catPhysX - static_cast<int>(std::lround(60.0 * p.scale * dpiScale)),
+                catPhysY - static_cast<int>(std::lround(84.0 * p.scale * dpiScale)),
+                catPhysX + static_cast<int>(std::lround(60.0 * p.scale * dpiScale)),
+                catPhysY + static_cast<int>(std::lround(28.0 * p.scale * dpiScale))
+            };
+            imeOverlapCat = rectsOverlapPad(catBodyRc, activeIme.rc, static_cast<int>(std::lround(16.0 * dpiScale)));
+        }
+
+        double maxGlobalAlpha = 255.0 * (std::clamp(opacityPct, 20, 100) / 100.0);
+        double contextAlpha = imeOverlapCat       ? 32.0   // ~12% sheer when overlapping IME candidates
+                            : (!fadeOnTextSelect) ? 255.0
+                            : textSelecting       ? 58.0   // ~23% opacity during active text drag-selection
+                            : typingActive        ? 78.0   // ~31% soft translucent while actively typing
+                            : textHoverActive     ? 125.0  // ~49% gentle translucent while hovering/editing text
+                                                  : 255.0;
+        catAlphaTarget = std::min(maxGlobalAlpha, contextAlpha);
+        double alphaTau = (imeOverlapCat || textSelecting) ? 0.045 : 0.085;
         catAlpha += (catAlphaTarget - catAlpha) * (1.0 - std::exp(-dt / alphaTau));
         if (std::fabs(catAlpha - catAlphaTarget) < 0.6) catAlpha = catAlphaTarget;
-        uint8_t presentAlpha = static_cast<uint8_t>(std::lround(std::clamp(catAlpha, 40.0, 255.0)));
+        uint8_t presentAlpha = static_cast<uint8_t>(std::lround(std::clamp(catAlpha, 24.0, 255.0)));
 
         catWin.present(physX, physY, presentAlpha);
 
@@ -1793,7 +1923,8 @@ struct App {
         }
 
         // Periodically reaffirm topmost Z-order only if another topmost window actually covers us
-        if (now - lastTopmostMs > 2500.0 && !trayMenu.isOpen()) {
+        // (skip while an IME candidate window is visible so we never jump above 3rd-party IME bars!)
+        if (now - lastTopmostMs > 2500.0 && !trayMenu.isOpen() && !activeIme.visible) {
             lastTopmostMs = now;
             if (yarnActive && yarnWin.visible()) {
                 LayeredSprite& frontWin = (yarnZState == 2) ? yarnWin : catWin;
@@ -1842,8 +1973,11 @@ struct App {
         hasOrigin = hasPrevPt = false;
         dragOriginIsFileArea = dragOriginIsResizeBorder = dragOriginIsText = textSelecting = suppressYarnThisDrag = false;
         textHoverActive = false;
+        typingActive = false;
+        lastMouseInputTick.store(GetTickCount(), std::memory_order_relaxed);
+        activeIme = {};
         textHoverSinceMs = textLeftSinceMs = 0.0;
-        catAlpha = catAlphaTarget = 255.0;
+        catAlpha = catAlphaTarget = 255.0 * (std::clamp(opacityPct, 20, 100) / 100.0);
         inLowPowerTier.store(false, std::memory_order_relaxed);
         wakeSignaled.store(false, std::memory_order_relaxed);
         yarnHeld = false;
@@ -1925,14 +2059,15 @@ struct HookThreadInit {
 
 LRESULT CALLBACK mouseHookProc(int code, WPARAM wParam, LPARAM lParam) {
     if (code >= 0 && g_app && g_app->hookActive.load(std::memory_order_acquire)) {
+        const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+        g_app->lastMouseInputTick.store(ms ? ms->time : GetTickCount(), std::memory_order_relaxed);
         if (wParam == WM_MOUSEMOVE) {
             if (g_app->inLowPowerTier.load(std::memory_order_relaxed)) {
                 if (!g_app->wakeSignaled.exchange(true, std::memory_order_acq_rel)) {
                     PostMessageW(g_app->msgHwnd, WM_APP_WAKE, 0, 0);
                 }
             }
-        } else {
-            const auto* ms = reinterpret_cast<const MSLLHOOKSTRUCT*>(lParam);
+        } else if (ms) {
             int delta = static_cast<short>(HIWORD(ms->mouseData));
             g_app->mouseRing.push({static_cast<UINT>(wParam), ms->pt, delta});
             PostMessageW(g_app->msgHwnd, WM_APP_MOUSE, 0, 0);
@@ -2594,6 +2729,7 @@ int runSelfTest(HINSTANCE hInst) {
         wApp->hideFromCapture = true;
         wApp->fadeOnTextSelect = false;
         wApp->langMode = LangMode::En;
+        wApp->opacityPct = 70;
 
         std::wstring tmpPref = getExeDir() + L"\\build\\selftest_prefs.txt";
         CreateDirectoryW((getExeDir() + L"\\build").c_str(), nullptr);
@@ -2603,7 +2739,8 @@ int runSelfTest(HINSTANCE hInst) {
             rFile->coat != wApp->coat || rFile->sizeVal != wApp->sizeVal || rFile->fpsCap != wApp->fpsCap ||
             rFile->cursorStyle != wApp->cursorStyle || rFile->autoPauseFullscreen != wApp->autoPauseFullscreen ||
             rFile->yarnMode != wApp->yarnMode || rFile->hideFromCapture != wApp->hideFromCapture ||
-            rFile->fadeOnTextSelect != wApp->fadeOnTextSelect || rFile->langMode != wApp->langMode) {
+            rFile->fadeOnTextSelect != wApp->fadeOnTextSelect || rFile->langMode != wApp->langMode ||
+            rFile->opacityPct != wApp->opacityPct) {
             prefsOk = false;
         }
         DeleteFileW(tmpPref.c_str());
@@ -2614,7 +2751,8 @@ int runSelfTest(HINSTANCE hInst) {
             rReg->coat != wApp->coat || rReg->sizeVal != wApp->sizeVal || rReg->fpsCap != wApp->fpsCap ||
             rReg->cursorStyle != wApp->cursorStyle || rReg->autoPauseFullscreen != wApp->autoPauseFullscreen ||
             rReg->yarnMode != wApp->yarnMode || rReg->hideFromCapture != wApp->hideFromCapture ||
-            rReg->fadeOnTextSelect != wApp->fadeOnTextSelect || rReg->langMode != wApp->langMode) {
+            rReg->fadeOnTextSelect != wApp->fadeOnTextSelect || rReg->langMode != wApp->langMode ||
+            rReg->opacityPct != wApp->opacityPct) {
             prefsOk = false;
         }
         RegDeleteKeyW(HKEY_CURRENT_USER, kTestReg);
@@ -2980,6 +3118,17 @@ int runSelfTest(HINSTANCE hInst) {
         app.textHoverActive = false;
         for (int i = 0; i < 40; ++i) { t += 16.0; app.renderFrame(t); }
         if (app.catAlpha < 250.0) textFadeOk = false;
+        // Also verify active typing fade (~31%) and custom global opacity ceiling (60% -> ~153)
+        app.typingActive = true;
+        for (int i = 0; i < 30; ++i) { t += 16.0; app.renderFrame(t); }
+        if (app.catAlpha < 64.0 || app.catAlpha > 92.0) textFadeOk = false;
+        app.typingActive = false;
+        app.opacityPct = 60;
+        for (int i = 0; i < 35; ++i) { t += 16.0; app.renderFrame(t); }
+        if (app.catAlpha < 144.0 || app.catAlpha > 162.0) textFadeOk = false;
+        app.opacityPct = 100;
+        for (int i = 0; i < 40; ++i) { t += 16.0; app.renderFrame(t); }
+        if (app.catAlpha < 250.0) textFadeOk = false;
     }
 
     // Verify TranslucentTB-style cascading Fluent MenuFlyout renders cleanly in dark & light themes,
@@ -3040,6 +3189,25 @@ int runSelfTest(HINSTANCE hInst) {
             SendMessageW(tm.hwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(togX, togY));
             SendMessageW(tm.hwnd(), WM_LBUTTONUP, 0, MAKELPARAM(togX, togY));
             if (clickCount != 2 || clickedCmd != IDM_FUN_ANIMS || tm.isOpen()) trayMenuOk = false;
+            tm.close();
+        }
+        // 4) Open Opacity submenu (subIdx=6), drag continuous slider to 50% (60% opacity), verify live callback & save!
+        int sliderPct = 100;
+        bool sliderSaved = false;
+        if (!tm.open(hInst, center, app.workRect, app.dpiScale, App::makeTrayCmdIds(),
+                     [&]() { st.opacityPct = sliderPct; return st; },
+                     [&](UINT cid, bool) { clickedCmd = cid; ++clickCount; },
+                     false, false,
+                     [&](int pct, bool saveNow) { sliderPct = pct; if (saveNow) sliderSaved = true; })) {
+            trayMenuOk = false;
+        } else {
+            int opRowX = 0, opRowY = 0, slX = 0, slY = 0;
+            if (!tm.getMainSubmenuCenter(6, opRowX, opRowY)) trayMenuOk = false;
+            SendMessageW(tm.hwnd(), WM_MOUSEMOVE, 0, MAKELPARAM(opRowX, opRowY));
+            if (!tm.isSubOpen() || !tm.subHwnd() || !tm.getSubSliderPoint(0.5, slX, slY)) trayMenuOk = false;
+            SendMessageW(tm.subHwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(slX, slY));
+            SendMessageW(tm.subHwnd(), WM_LBUTTONUP, 0, MAKELPARAM(slX, slY));
+            if (sliderPct < 58 || sliderPct > 62 || !sliderSaved || !tm.isOpen()) trayMenuOk = false;
             tm.close();
         }
         if (tm.isOpen() || tm.isSubOpen()) trayMenuOk = false;
@@ -3234,6 +3402,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     App app;
     g_app = &app;
     app.hInst = hInst;
+    app.lastMouseInputTick.store(GetTickCount(), std::memory_order_relaxed);
     app.loadPrefs();
     app.taskbarCreatedMsg = RegisterWindowMessageW(L"TaskbarCreated");
 
