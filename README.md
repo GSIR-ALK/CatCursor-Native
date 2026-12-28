@@ -129,6 +129,6 @@ powershell -ExecutionPolicy Bypass -File .\build.ps1
 ---
 
 ## 开源协议与致谢
-
+- 素材与创意源自　@bitan_builds
 - 架构与交互灵感源自 [SpaceX-Vision/CatCursor](https://github.com/SpaceX-Vision/CatCursor)（MIT License，详见 `LICENSE-upstream.txt`）。
 - 本项目基于 [MIT License](LICENSE) 开源。
