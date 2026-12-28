@@ -129,6 +129,6 @@ Builds, signs, and packages a single **Universal (`x86_64` + `arm64`)** `dist_ma
 ---
 
 ## License & Credits
-
+- Materials & concept by @bitan_builds
 - Architecture and interaction design inspired by [SpaceX-Vision/CatCursor](https://github.com/SpaceX-Vision/CatCursor) (MIT License; see `LICENSE-upstream.txt`).
 - Licensed under the [MIT License](LICENSE).
