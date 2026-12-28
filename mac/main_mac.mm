@@ -33,6 +33,25 @@
 #include <string>
 #include <vector>
 
+// Captures GitHub releases/latest 302 Location header without following redirect (0 API rate-limit, 0 JSON)
+@interface CatUpdateRedirectBlocker : NSObject <NSURLSessionTaskDelegate>
+@property (nonatomic, copy) NSString* capturedLocation;
+@end
+
+@implementation CatUpdateRedirectBlocker
+- (void)URLSession:(NSURLSession*)session
+              task:(NSURLSessionTask*)task
+willPerformHTTPRedirection:(NSHTTPURLResponse*)response
+        newRequest:(NSURLRequest*)request
+ completionHandler:(void (^)(NSURLRequest* _Nullable))completionHandler {
+    (void)session; (void)task; (void)response;
+    if (request && request.URL) {
+        self.capturedLocation = request.URL.absoluteString;
+    }
+    completionHandler(nil);
+}
+@end
+
 namespace {
 
 enum class YarnMode : int {
@@ -100,25 +119,6 @@ struct MouseRing {
         return true;
     }
 };
-
-// Captures GitHub releases/latest 302 Location header without following redirect (0 API rate-limit, 0 JSON)
-@interface CatUpdateRedirectBlocker : NSObject <NSURLSessionTaskDelegate>
-@property (nonatomic, copy) NSString* capturedLocation;
-@end
-
-@implementation CatUpdateRedirectBlocker
-- (void)URLSession:(NSURLSession*)session
-              task:(NSURLSessionTask*)task
-willPerformHTTPRedirection:(NSHTTPURLResponse*)response
-        newRequest:(NSURLRequest*)request
- completionHandler:(void (^)(NSURLRequest* _Nullable))completionHandler {
-    (void)session; (void)task; (void)response;
-    if (request && request.URL) {
-        self.capturedLocation = request.URL.absoluteString;
-    }
-    completionHandler(nil);
-}
-@end
 
 struct MacApp;
 MacApp* g_app = nullptr;
