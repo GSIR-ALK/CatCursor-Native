@@ -24,7 +24,11 @@ jobs:
 
       - name: Build CatCursor.exe (MSVC C++20)
         shell: pwsh
-        run: powershell -ExecutionPolicy Bypass -File .\build.ps1
+        run: |
+          if ($env:GITHUB_REF_NAME -and $env:GITHUB_REF_NAME.StartsWith('v')) {
+            $env:APP_VERSION = $env:GITHUB_REF_NAME.Substring(1)
+          }
+          powershell -ExecutionPolicy Bypass -File .\build.ps1
 
       - name: Run Windows self-test
         shell: pwsh

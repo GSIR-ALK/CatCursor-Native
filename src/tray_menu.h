@@ -1,5 +1,6 @@
 #pragma once
 
+#include "app_version.h"
 #include "canvas2d.h"
 #include <windows.h>
 #include <dwmapi.h>
@@ -32,13 +33,15 @@ public:
         int coat = 2;              // 0=Black, 1=Orange, 2=Calico, 3=Jianzhou
         int sizeVal = 78;          // 55, 78, 116
         int opacityPct = 100;      // 20..100 continuous global opacity ceiling
-        int cursorStyle = 0;       // 0=CatnipWand, 1=Native, 2=CatnipStatic, 3=LaserDot
+        int cursorStyle = 0;       // 0=CatnipWand, 1=Native, 3=LaserDot, 4=Dot
         int yarnMode = 1;          // 0=Always, 1=HideOnFileDrag, 2=Disabled
+        int followSpeed = 100;     // 50..300 (0.5x..3.0x continuous) or 2=Classic (v1.0.0)
         int fpsCap = 0;            // 0=Auto, 60, 30
         int langMode = 0;          // 0=Auto, 1=Zh, 2=En
         bool isEnglish = false;    // resolved display language
         bool autoPauseFs = true;
         bool funAnims = true;
+        bool showPawprints = false;
         bool textFade = true;
         bool hideCapture = false;
         bool autoStart = false;
@@ -47,19 +50,22 @@ public:
         double liveFps = 0.0;
     };
 
-    using ActionCallback  = std::function<void(UINT cmdId, bool closeAfter)>;
-    using OpacityCallback = std::function<void(int pct, bool saveNow)>;
-    using StateGetter     = std::function<State()>;
+    using ActionCallback      = std::function<void(UINT cmdId, bool closeAfter)>;
+    using OpacityCallback     = std::function<void(int pct, bool saveNow)>;
+    using FollowSpeedCallback = std::function<void(int speedVal, bool saveNow)>;
+    using StateGetter         = std::function<State()>;
 
     struct CmdIds {
         UINT coatBlack, coatOrange, coatCalico, coatJianzhou;
         UINT sizeSmall, sizeMedium, sizeLarge;
         UINT opacityReset;
-        UINT curCatnip, curCatnipStatic, curLaserDot, curNative;
+        UINT curCatnip, curLaserDot, curDot, curNative;
         UINT yarnHideFile, yarnAlways, yarnOff;
+        UINT followReset, followClassic;
         UINT fpsAuto, fps60, fps30;
         UINT langAuto, langZh, langEn;
-        UINT autoFs, funAnims, textFade, hideCapture, autoStart;
+        UINT autoFs, funAnims, pawprints, textFade, hideCapture, autoStart;
+        UINT checkUpdates;
         UINT togglePause, exitApp;
     };
 
@@ -134,6 +140,11 @@ public:
             int finalOp = getState_ ? getState_().opacityPct : 100;
             onOpacity_(finalOp, true);
         }
+        if (wasOpen && followSpeedDirty_ && onFollowSpeed_) {
+            followSpeedDirty_ = false;
+            int finalSpd = getState_ ? getState_().followSpeed : 100;
+            onFollowSpeed_(finalSpd, true);
+        }
         closeSubmenu();
         destroySurface(mainSurf_);
         releaseSharedResources();
@@ -141,6 +152,7 @@ public:
         mainPressed_ = -1;
         openSubIdx_ = -1;
         opacityDirty_ = false;
+        followSpeedDirty_ = false;
         mainTrackingLeave_ = false;
         useNativeAcrylic_ = false;
         if (wasOpen) {
@@ -161,7 +173,8 @@ public:
 
     bool open(HINSTANCE hInst, POINT anchorPt, const RECT& workRect, double dpiScale,
               const CmdIds& ids, StateGetter getter, ActionCallback onAction, bool excludeCapture,
-              bool showVisible = true, OpacityCallback onOpacity = nullptr) {
+              bool showVisible = true, OpacityCallback onOpacity = nullptr,
+              FollowSpeedCallback onFollowSpeed = nullptr) {
         close();
         dismissedByTrayMs_ = 0;
         hInst_ = hInst;
@@ -169,7 +182,9 @@ public:
         getState_ = std::move(getter);
         onAction_ = std::move(onAction);
         onOpacity_ = std::move(onOpacity);
+        onFollowSpeed_ = std::move(onFollowSpeed);
         opacityDirty_ = false;
+        followSpeedDirty_ = false;
         excludeCapture_ = excludeCapture;
         showVisible_ = showVisible;
         workRect_ = workRect;
@@ -275,7 +290,7 @@ public:
     // Offline preview renderer: composites BOTH the main MenuFlyout AND an open left-cascading submenu
     // (matching TranslucentTB's exact layout!) onto a clean dark or light backdrop for visual verification.
     bool renderPreview(const State& st, const CmdIds& ids, double dpiScale, bool darkBg,
-                       std::vector<uint32_t>& outBgra, int& outW, int& outH) {
+                       std::vector<uint32_t>& outBgra, int& outW, int& outH, int previewSubIdx = 3) {
         ids_ = ids;
         dpi_ = std::clamp(dpiScale, 1.0, 3.0);
         darkTheme_ = darkBg;
@@ -283,8 +298,8 @@ public:
         padDip_ = FALLBACK_SHADOW_PAD;
 
         buildMainLayout(st.isEnglish);
-        openSubIdx_ = 0; // Preview "猫咪花色 / Cat Coat" cascading submenu open on the left!
-        mainHover_ = 0;
+        openSubIdx_ = previewSubIdx;
+        mainHover_ = findMainRowForSub(previewSubIdx);
         subHover_ = -1;
         buildSubLayout(openSubIdx_, st.isEnglish);
 
@@ -305,7 +320,7 @@ public:
         renderSurface(mainSurf_, mainItems_, mainDividers_, mainCardW_, mainCardH_, mainHover_, -1, st, false);
         renderSurface(subSurf_, subItems_, subDividers_, subCardW_, subCardH_, subHover_, -1, st, true);
 
-        // Compose side-by-side: [Submenu on left] [gap 2 DIP] [Main menu on right]
+        // Compose side-by-side bottom-aligned (exact taskbar popup geometry): [Submenu on left] [gap 2 DIP] [Main menu on right]
         int overlap = static_cast<int>(std::lround((padDip_ * 2.0 - 2.0) * dpi_));
         outW = subW + mainW - overlap;
         outH = std::max(mainH, subH);
@@ -343,9 +358,15 @@ public:
             }
         };
 
-        // Main menu on right, submenu on left aligned with row 0
-        blitOver(mainSurf_.bits, mainW, mainH, subW - overlap, 0);
-        blitOver(subSurf_.bits, subW, subH, 0, 0);
+        // Main menu on right (bottom-aligned), submenu on left aligned cleanly to parent row & bottom work area
+        int mainOy = outH - mainH;
+        int subOy  = 0;
+        if (mainHover_ >= 0 && mainHover_ < static_cast<int>(mainItems_.size())) {
+            int wantSubOy = mainOy + static_cast<int>(std::lround((mainItems_[mainHover_].y - PAD_V - padDip_) * dpi_));
+            subOy = std::clamp(wantSubOy, 0, std::max(0, outH - subH));
+        }
+        blitOver(mainSurf_.bits, mainW, mainH, subW - overlap, mainOy);
+        blitOver(subSurf_.bits, subW, subH, 0, subOy);
 
         destroySurface(subSurf_);
         destroySurface(mainSurf_);
@@ -360,6 +381,7 @@ private:
     static constexpr double FALLBACK_SHADOW_PAD = 12.0;
     static constexpr double CARD_R = 8.0; // Windows 11 MenuFlyout native corner radius
     static constexpr double ROW_H  = 31.0;
+    static constexpr double HDR_H  = 22.0;
     static constexpr double PAD_V  = 5.0;
     static constexpr double PAD_H  = 4.0;
 
@@ -368,7 +390,8 @@ private:
         Toggle,
         Radio,
         Action,
-        Slider
+        Slider,
+        Header
     };
 
     enum class IconId {
@@ -377,9 +400,8 @@ private:
         Size,
         Opacity,
         Cursor,
-        Yarn,
-        Fps,
-        Globe,
+        Interact,
+        Settings,
         Pause,
         Exit
     };
@@ -544,6 +566,11 @@ private:
                             int curOp = getState_ ? getState_().opacityPct : 100;
                             onOpacity_(curOp, true);
                         }
+                        if (followSpeedDirty_ && onFollowSpeed_) {
+                            followSpeedDirty_ = false;
+                            int curSpd = getState_ ? getState_().followSpeed : 100;
+                            onFollowSpeed_(curSpd, true);
+                        }
                     }
                     if (subPressed_ != -1) {
                         subPressed_ = -1;
@@ -573,9 +600,7 @@ private:
                 double dy = static_cast<short>(HIWORD(lp)) / dpi_;
                 if (isSub) {
                     if (subDraggingSlider_ && subPressed_ >= 0 && subPressed_ < static_cast<int>(subItems_.size())) {
-                        int pct = opacityFromSliderX(subItems_[subPressed_], dx);
-                        opacityDirty_ = true;
-                        if (onOpacity_) onOpacity_(pct, false);
+                        applySliderDrag(subItems_[subPressed_], dx, false);
                         renderSubAndPresent();
                         return 0;
                     }
@@ -641,9 +666,7 @@ private:
                         SetCapture(hwnd);
                         if (subItems_[idx].kind == RowKind::Slider) {
                             subDraggingSlider_ = true;
-                            int pct = opacityFromSliderX(subItems_[idx], dx);
-                            opacityDirty_ = true;
-                            if (onOpacity_) onOpacity_(pct, false);
+                            applySliderDrag(subItems_[idx], dx, false);
                         }
                         renderSubAndPresent();
                     }
@@ -678,9 +701,7 @@ private:
                         subPressed_ = -1;
                         if (GetCapture() == hwnd) ReleaseCapture();
                         if (sliderIdx >= 0 && sliderIdx < static_cast<int>(subItems_.size())) {
-                            int pct = opacityFromSliderX(subItems_[sliderIdx], dx);
-                            opacityDirty_ = false;
-                            if (onOpacity_) onOpacity_(pct, true);
+                            applySliderDrag(subItems_[sliderIdx], dx, true);
                         }
                         if (isSubOpen()) renderSubAndPresent();
                         return 0;
@@ -748,6 +769,7 @@ private:
     static int hitTest(const std::vector<MenuRow>& rows, double dipX, double dipY) {
         for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
             const auto& it = rows[i];
+            if (it.kind == RowKind::Header) continue;
             if (dipX >= it.x && dipX <= it.x + it.w && dipY >= it.y && dipY <= it.y + it.h) {
                 return i;
             }
@@ -759,7 +781,7 @@ private:
         mainItems_.clear();
         mainDividers_.clear();
 
-        mainCardW_ = isEnglish ? 228.0 : 212.0;
+        mainCardW_ = isEnglish ? 204.0 : 184.0;
         const double ox = padDip_;
         const double oy = padDip_;
         const double itemX = ox + PAD_H;
@@ -776,29 +798,24 @@ private:
             y += 9.0;
         };
 
-        // Group 1: Appearance & Behavior submenus (exact TranslucentTB hierarchy)
-        addRow(RowKind::Submenu, IconId::Cat,     0, 0, 0, false, L"猫咪花色",   L"Cat Coat");
-        addRow(RowKind::Submenu, IconId::Size,    0, 0, 1, false, L"猫咪尺寸",   L"Cat Size");
-        addRow(RowKind::Submenu, IconId::Opacity, 0, 0, 6, false, L"全局透明度", L"Opacity");
-        addRow(RowKind::Submenu, IconId::Cursor,  0, 0, 2, false, L"指针样式",   L"Cursor Style");
-        addRow(RowKind::Submenu, IconId::Yarn,    0, 0, 3, false, L"拖动毛线球", L"Drag Yarn Ball");
-        addRow(RowKind::Submenu, IconId::Fps,     0, 0, 4, false, L"刷新率上限", L"Frame Rate Cap");
+        // Compact 8-row TranslucentTB-style main menu:
+        // Group 1: High-frequency appearance controls
+        addRow(RowKind::Submenu, IconId::Cat,      0, 0, 0, false, L"猫咪花色",   L"Cat Coat");
+        addRow(RowKind::Submenu, IconId::Size,     0, 0, 1, false, L"猫咪尺寸",   L"Cat Size");
+        addRow(RowKind::Submenu, IconId::Opacity,  0, 0, 6, false, L"全局透明度", L"Opacity");
+        addRow(RowKind::Submenu, IconId::Cursor,   0, 0, 2, false, L"指针样式",   L"Cursor Style");
 
         addDiv();
 
-        // Group 2: Checkmark toggles (exact TranslucentTB checkmark rows)
-        addRow(RowKind::Toggle, IconId::None, ids_.autoFs,      0, -1, true, L"全屏/游戏自动静默",     L"Auto-Pause in Fullscreen");
-        addRow(RowKind::Toggle, IconId::None, ids_.funAnims,    1, -1, true, L"趣味互动彩蛋",          L"Playful Animations");
-        addRow(RowKind::Toggle, IconId::None, ids_.textFade,    2, -1, true, L"选字/输入时自动半透明", L"Auto-Fade on Text Select");
-        addRow(RowKind::Toggle, IconId::None, ids_.hideCapture, 3, -1, true, L"截图/录屏时隐藏",       L"Hide from Screen Capture");
-        addRow(RowKind::Toggle, IconId::None, ids_.autoStart,   4, -1, true, L"开机自启动",            L"Launch at Startup");
+        // Group 2: Two clean grouped 2-level submenus (zero awkward 3-level aiming!)
+        addRow(RowKind::Submenu, IconId::Interact, 0, 0, 3, false, L"互动与跟随", L"Behavior & Follow");
+        addRow(RowKind::Submenu, IconId::Settings, 0, 0, 4, false, L"设置",       L"Settings");
 
         addDiv();
 
-        // Group 3: Language submenu + Pause + Exit (exact TranslucentTB footer style)
-        addRow(RowKind::Submenu, IconId::Globe, 0,                0,  5, false, L"语言 / Language", L"Language / 语言");
-        addRow(RowKind::Action,  IconId::Pause, ids_.togglePause, 0, -1, true,  L"暂停猫猫",        L"Pause Cat");
-        addRow(RowKind::Action,  IconId::Exit,  ids_.exitApp,     1, -1, true,  L"退出",            L"Exit");
+        // Group 3: Pause + Exit
+        addRow(RowKind::Action,  IconId::Pause, ids_.togglePause, 0, -1, true, L"暂停猫猫", L"Pause Cat");
+        addRow(RowKind::Action,  IconId::Exit,  ids_.exitApp,     1, -1, true, L"退出",     L"Exit");
 
         y += PAD_V;
         mainCardH_ = y - oy;
@@ -807,6 +824,107 @@ private:
     void buildSubLayout(int subIdx, bool isEnglish) {
         subItems_.clear();
         subDividers_.clear();
+
+        const double ox = padDip_;
+        const double oy = padDip_;
+        double y = oy + PAD_V;
+        auto finishSub = [&](double wDip) {
+            subCardW_ = wDip;
+            y += PAD_V;
+            subCardH_ = y - oy;
+        };
+
+        if (subIdx == 3) {
+            // Grouped submenu: Behavior & Follow (continuous Follow Speed slider + Classic + Drag Yarn Ball)
+            double wDip = isEnglish ? 216.0 : 208.0;
+            double itemX = ox + PAD_H;
+            double itemW = wDip - PAD_H * 2.0;
+            auto addHdr = [&](const wchar_t* zh, const wchar_t* en) {
+                subItems_.push_back({itemX, y, itemW, HDR_H, RowKind::Header, IconId::None, 0, 0, -1, false, zh, en});
+                y += HDR_H;
+            };
+            auto addRadio = [&](UINT cmd, int val, int grp, const wchar_t* zh, const wchar_t* en) {
+                subItems_.push_back({itemX, y, itemW, ROW_H, RowKind::Radio, IconId::None, cmd, val, grp, true, zh, en});
+                y += ROW_H;
+            };
+            auto addDiv = [&]() {
+                subDividers_.push_back(y + 4.0);
+                y += 9.0;
+            };
+
+            addHdr(L"跟随指针速度", L"Follow Speed");
+            subItems_.push_back({itemX, y, itemW, 34.0, RowKind::Slider, IconId::None, 0, 0, 7, false, L"", L""});
+            y += 34.0;
+            addRadio(ids_.followReset,   100, 7, L"恢复默认 (1.0×)",     L"Reset to 1.0×");
+            addRadio(ids_.followClassic,   2, 7, L"经典跟手",            L"Classic");
+            addDiv();
+            addHdr(L"拖动毛线球", L"Drag Yarn Ball");
+            addRadio(ids_.yarnHideFile, 1, 3, L"拖动文件时隐藏", L"Hide on File Drag");
+            addRadio(ids_.yarnAlways,   0, 3, L"始终显示",       L"Always Show");
+            addRadio(ids_.yarnOff,      2, 3, L"仅伸爪推动",     L"Off (Push Pose Only)");
+            finishSub(wDip);
+            return;
+        }
+
+        if (subIdx == 4) {
+            // Grouped submenu: Settings (Frame Rate Cap + 6 toggles + Language + Check for Updates)
+            double wDip = isEnglish ? 236.0 : 210.0;
+            double itemX = ox + PAD_H;
+            double itemW = wDip - PAD_H * 2.0;
+            auto addHdr = [&](const wchar_t* zh, const wchar_t* en) {
+                subItems_.push_back({itemX, y, itemW, HDR_H, RowKind::Header, IconId::None, 0, 0, -1, false, zh, en});
+                y += HDR_H;
+            };
+            auto addRadio = [&](UINT cmd, int val, int grp, const wchar_t* zh, const wchar_t* en) {
+                subItems_.push_back({itemX, y, itemW, ROW_H, RowKind::Radio, IconId::None, cmd, val, grp, true, zh, en});
+                y += ROW_H;
+            };
+            auto addToggle = [&](UINT cmd, int val, const wchar_t* zh, const wchar_t* en) {
+                subItems_.push_back({itemX, y, itemW, ROW_H, RowKind::Toggle, IconId::None, cmd, val, -1, true, zh, en});
+                y += ROW_H;
+            };
+            auto addDiv = [&]() {
+                subDividers_.push_back(y + 4.0);
+                y += 9.0;
+            };
+
+            addHdr(L"刷新率上限", L"Frame Rate Cap");
+            addRadio(ids_.fpsAuto,  0, 4, L"自动高刷", L"Auto (Adaptive)");
+            addRadio(ids_.fps60,   60, 4, L"60 FPS",  L"60 FPS");
+            addRadio(ids_.fps30,   30, 4, L"30 FPS",  L"30 FPS");
+            addDiv();
+            addToggle(ids_.autoFs,      0, L"全屏/游戏自动静默",     L"Auto-Pause in Fullscreen");
+            addToggle(ids_.funAnims,    1, L"趣味互动彩蛋",          L"Playful Animations");
+            addToggle(ids_.pawprints,   5, L"走路脚印",              L"Walking Pawprints");
+            addToggle(ids_.textFade,    2, L"选字/输入时自动半透明", L"Auto-Fade on Text Select");
+            addToggle(ids_.hideCapture, 3, L"截图/录屏时隐藏",       L"Hide from Screen Capture");
+            addToggle(ids_.autoStart,   4, L"开机自启动",            L"Launch at Startup");
+            addDiv();
+            addHdr(L"语言 / Language", L"Language / 语言");
+            addRadio(ids_.langAuto, 0, 5, L"跟随系统", L"Auto (System)");
+            addRadio(ids_.langZh,   1, 5, L"简体中文", L"简体中文");
+            addRadio(ids_.langEn,   2, 5, L"English",  L"English");
+            addDiv();
+            subItems_.push_back({itemX, y, itemW, ROW_H, RowKind::Action, IconId::None, ids_.checkUpdates, 2, -1, true, L"", L""});
+            y += ROW_H;
+            finishSub(wDip);
+            return;
+        }
+
+        if (subIdx == 6) {
+            // Global Opacity (20%..100% live Fluent slider + Reset to 100%)
+            double wDip = 208.0;
+            double itemX = ox + PAD_H;
+            double itemW = wDip - PAD_H * 2.0;
+            subItems_.push_back({itemX, y, itemW, 34.0, RowKind::Slider, IconId::None, 0, 0, 6, false, L"", L""});
+            y += 34.0;
+            subDividers_.push_back(y + 4.0);
+            y += 9.0;
+            subItems_.push_back({itemX, y, itemW, ROW_H, RowKind::Radio, IconId::None, ids_.opacityReset, 100, 6, true, L"恢复默认 (100%)", L"Reset to 100%"});
+            y += ROW_H;
+            finishSub(wDip);
+            return;
+        }
 
         struct SubOpt { UINT cmdId; int val; const wchar_t* zh; const wchar_t* en; };
         std::vector<SubOpt> opts;
@@ -831,71 +949,25 @@ private:
                 };
                 break;
             case 2: // Cursor Style
-                wDip = isEnglish ? 206.0 : 192.0;
+                wDip = isEnglish ? 204.0 : 164.0;
                 opts = {
-                    {ids_.curCatnip,       0, L"绿色逗猫棒 (弹性)", L"Catnip Wand (Flex)"},
-                    {ids_.curCatnipStatic, 2, L"绿色逗猫棒 (静态)", L"Catnip Wand (Static)"},
-                    {ids_.curLaserDot,     3, L"小红点激光笔",      L"Red Laser Dot"},
-                    {ids_.curNative,       1, L"保留系统指针",      L"Native Windows Cursor"},
+                    {ids_.curCatnip,   0, L"绿色逗猫棒",   L"Catnip Wand"},
+                    {ids_.curLaserDot, 3, L"小红点激光笔", L"Red Laser Dot"},
+                    {ids_.curDot,      4, L"黑色圆点",     L"Black Dot"},
+                    {ids_.curNative,   1, L"保留系统指针", L"Native Windows Cursor"},
                 };
                 break;
-            case 3: // Drag Yarn Ball
-                wDip = isEnglish ? 200.0 : 186.0;
-                opts = {
-                    {ids_.yarnHideFile, 1, L"拖动文件时隐藏", L"Hide on File Drag"},
-                    {ids_.yarnAlways,   0, L"始终显示",       L"Always Show"},
-                    {ids_.yarnOff,      2, L"仅伸爪推动",     L"Off (Push Pose Only)"},
-                };
-                break;
-            case 4: // FPS Cap
-                wDip = isEnglish ? 170.0 : 148.0;
-                opts = {
-                    {ids_.fpsAuto,  0, L"自动高刷", L"Auto (Adaptive)"},
-                    {ids_.fps60,   60, L"60 FPS",  L"60 FPS"},
-                    {ids_.fps30,   30, L"30 FPS",  L"30 FPS"},
-                };
-                break;
-            case 5: // Language
-                wDip = isEnglish ? 162.0 : 144.0;
-                opts = {
-                    {ids_.langAuto, 0, L"跟随系统", L"Auto (System)"},
-                    {ids_.langZh,   1, L"简体中文", L"简体中文"},
-                    {ids_.langEn,   2, L"English",  L"English"},
-                };
-                break;
-            case 6: { // Global Opacity (20%..100% live Fluent slider + Reset to 100%)
-                subCardW_ = 208.0;
-                const double ox = padDip_;
-                const double oy = padDip_;
-                const double itemX = ox + PAD_H;
-                const double itemW = subCardW_ - PAD_H * 2.0;
-                double y = oy + PAD_V;
-                subItems_.push_back({itemX, y, itemW, 34.0, RowKind::Slider, IconId::None, 0, 0, 6, false, L"", L""});
-                y += 34.0;
-                subDividers_.push_back(y + 4.0);
-                y += 9.0;
-                subItems_.push_back({itemX, y, itemW, ROW_H, RowKind::Radio, IconId::None, ids_.opacityReset, 100, 6, true, L"恢复默认 (100%)", L"Reset to 100%"});
-                y += ROW_H + PAD_V;
-                subCardH_ = y - oy;
-                return;
-            }
             default:
                 break;
         }
 
-        subCardW_ = wDip;
-        const double ox = padDip_;
-        const double oy = padDip_;
-        const double itemX = ox + PAD_H;
-        const double itemW = subCardW_ - PAD_H * 2.0;
-        double y = oy + PAD_V;
-
+        double itemX = ox + PAD_H;
+        double itemW = wDip - PAD_H * 2.0;
         for (const auto& o : opts) {
             subItems_.push_back({itemX, y, itemW, ROW_H, RowKind::Radio, IconId::None, o.cmdId, o.val, subIdx, true, o.zh, o.en});
             y += ROW_H;
         }
-        y += PAD_V;
-        subCardH_ = y - oy;
+        finishSub(wDip);
     }
 
     void closeSubmenu() {
@@ -908,11 +980,32 @@ private:
         subTrackingLeave_ = false;
     }
 
-    static int opacityFromSliderX(const MenuRow& it, double dipX) {
+    static double sliderFracFromX(const MenuRow& it, double dipX) {
         double tx0 = it.x + 12.0;
         double tx1 = it.x + it.w - 50.0;
-        double frac = std::clamp((dipX - tx0) / std::max(1.0, tx1 - tx0), 0.0, 1.0);
-        return std::clamp(static_cast<int>(std::lround(20.0 + frac * 80.0)), 20, 100);
+        return std::clamp((dipX - tx0) / std::max(1.0, tx1 - tx0), 0.0, 1.0);
+    }
+
+    static int opacityFromSliderX(const MenuRow& it, double dipX) {
+        return std::clamp(static_cast<int>(std::lround(20.0 + sliderFracFromX(it, dipX) * 80.0)), 20, 100);
+    }
+
+    static int followSpeedFromSliderX(const MenuRow& it, double dipX) {
+        // 50%..300% (0.5x..3.0x) snapped cleanly in 10% (0.1x) increments
+        int raw = static_cast<int>(std::lround((50.0 + sliderFracFromX(it, dipX) * 250.0) / 10.0)) * 10;
+        return std::clamp(raw, 50, 300);
+    }
+
+    void applySliderDrag(const MenuRow& it, double dipX, bool saveNow) {
+        if (it.subIdx == 7) {
+            int spd = followSpeedFromSliderX(it, dipX);
+            followSpeedDirty_ = !saveNow;
+            if (onFollowSpeed_) onFollowSpeed_(spd, saveNow);
+        } else {
+            int pct = opacityFromSliderX(it, dipX);
+            opacityDirty_ = !saveNow;
+            if (onOpacity_) onOpacity_(pct, saveNow);
+        }
     }
 
     void openSubmenu(int subIdx, int parentRowIdx) {
@@ -1006,7 +1099,11 @@ private:
             -static_cast<int>(std::lround(12.2 * dpi_)), 0, 0, 0, FW_NORMAL,
             FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
-        return fontMenu_ != nullptr;
+        fontHeader_ = CreateFontW(
+            -static_cast<int>(std::lround(10.5 * dpi_)), 0, 0, 0, FW_NORMAL,
+            FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+        return fontMenu_ != nullptr && fontHeader_ != nullptr;
     }
 
     void releaseSharedResources() {
@@ -1016,6 +1113,7 @@ private:
             hTheme_ = nullptr;
         }
         if (fontMenu_) { DeleteObject(fontMenu_); fontMenu_ = nullptr; }
+        if (fontHeader_) { DeleteObject(fontHeader_); fontHeader_ = nullptr; }
         if (textDC_) {
             if (oldTextBmp_) SelectObject(textDC_, oldTextBmp_);
             DeleteDC(textDC_);
@@ -1114,8 +1212,9 @@ private:
     }
 
     void drawTextAA(Surface& sf, const wchar_t* text, double dipX, double dipY, double dipW, double dipH,
-                    RGBA col, UINT alignFlags) {
-        if (!text || !text[0] || !textDC_ || !textBits_ || !sf.bits || !fontMenu_) return;
+                    RGBA col, UINT alignFlags, HFONT customFont = nullptr) {
+        HFONT useFont = customFont ? customFont : fontMenu_;
+        if (!text || !text[0] || !textDC_ || !textBits_ || !sf.bits || !useFont) return;
         if (!ensureTextScratch(sf.physW, sf.physH)) return;
 
         int rx0 = std::clamp(static_cast<int>(std::floor(dipX * dpi_)) - 2, 0, sf.physW);
@@ -1136,7 +1235,7 @@ private:
         };
 
         const auto& api = DwmApi::get();
-        HGDIOBJ oldF = SelectObject(textDC_, fontMenu_);
+        HGDIOBJ oldF = SelectObject(textDC_, useFont);
         bool usedTheme = false;
         if (hTheme_ && api.drawThemeTextEx) {
             DTTOPTS opt{};
@@ -1195,6 +1294,7 @@ private:
                 case 2: return st.textFade;
                 case 3: return st.hideCapture;
                 case 4: return st.autoStart;
+                case 5: return st.showPawprints;
             }
         } else if (it.kind == RowKind::Radio) {
             switch (it.subIdx) {
@@ -1205,6 +1305,7 @@ private:
                 case 4: return st.fpsCap == it.val;
                 case 5: return st.langMode == it.val;
                 case 6: return st.opacityPct == it.val;
+                case 7: return st.followSpeed == it.val;
             }
         }
         return false;
@@ -1267,34 +1368,25 @@ private:
                 c.stroke();
                 break;
             }
-            case IconId::Yarn: {
-                // Minimalist yarn ball circle + curved strands
-                c.beginPath(); c.arc(cx, cy, 5.2, 0.0, TAU); c.stroke();
-                c.beginPath();
-                c.moveTo(cx - 4.0, cy - 2.6); c.quadraticCurveTo(cx, cy - 0.4, cx + 4.4, cy - 1.6);
-                c.moveTo(cx - 4.5, cy + 1.2); c.quadraticCurveTo(cx + 0.2, cy + 2.8, cx + 3.8, cy + 2.4);
-                c.stroke();
+            case IconId::Interact: {
+                // Minimalist cat paw-print (3 separate crisp toe pads + rounded palm outline)
+                c.beginPath(); c.arc(cx - 4.0, cy - 1.5, 1.15, 0.0, TAU); c.fill();
+                c.beginPath(); c.arc(cx,       cy - 4.0, 1.15, 0.0, TAU); c.fill();
+                c.beginPath(); c.arc(cx + 4.0, cy - 1.5, 1.15, 0.0, TAU); c.fill();
+                c.beginPath(); c.ellipse(cx, cy + 2.4, 2.9, 2.1, 0.0, 0.0, TAU); c.stroke();
                 break;
             }
-            case IconId::Fps: {
-                // Minimalist speedometer / refresh gauge arc + needle
+            case IconId::Settings: {
+                // Crisp Windows 11 Fluent gear glyph (inner ring + outer ring + 6 radial teeth)
+                c.beginPath(); c.arc(cx, cy, 1.85, 0.0, TAU); c.stroke();
+                c.beginPath(); c.arc(cx, cy, 4.15, 0.0, TAU); c.stroke();
                 c.beginPath();
-                c.arc(cx, cy + 1.0, 5.4, PI * 0.85, TAU + PI * 0.15);
-                c.stroke();
-                c.beginPath();
-                c.moveTo(cx, cy + 1.2);
-                c.lineTo(cx + 3.0, cy - 2.2);
-                c.stroke();
-                c.beginPath(); c.arc(cx, cy + 1.2, 1.0, 0.0, TAU); c.fill();
-                break;
-            }
-            case IconId::Globe: {
-                // Minimalist globe (circle + equator + vertical meridian curves)
-                c.beginPath(); c.arc(cx, cy, 5.4, 0.0, TAU); c.stroke();
-                c.beginPath();
-                c.moveTo(cx - 5.2, cy); c.lineTo(cx + 5.2, cy);
-                c.moveTo(cx, cy - 5.3); c.quadraticCurveTo(cx - 3.2, cy, cx, cy + 5.3);
-                c.moveTo(cx, cy - 5.3); c.quadraticCurveTo(cx + 3.2, cy, cx, cy + 5.3);
+                for (int k = 0; k < 6; ++k) {
+                    double a = k * (TAU / 6.0);
+                    double ca = std::cos(a), sa = std::sin(a);
+                    c.moveTo(cx + ca * 4.2, cy + sa * 4.2);
+                    c.lineTo(cx + ca * 5.6, cy + sa * 5.6);
+                }
                 c.stroke();
                 break;
             }
@@ -1387,6 +1479,7 @@ private:
         // Transient Acrylic + native 8px rounded corners + native 1px Fluent border + shadow shine through!
 
         const RGBA colText    = darkTheme_ ? RGBA::fromFloatAlpha(246, 246, 248, 0.96) : RGBA::fromFloatAlpha(24, 24, 27, 0.94);
+        const RGBA colHeader  = darkTheme_ ? RGBA::fromFloatAlpha(188, 192, 200, 0.72) : RGBA::fromFloatAlpha(96, 100, 108, 0.78);
         const RGBA colIcon    = darkTheme_ ? RGBA::fromFloatAlpha(232, 234, 238, 0.88) : RGBA::fromFloatAlpha(38, 40, 46, 0.86);
         const RGBA colChevron = darkTheme_ ? RGBA::fromFloatAlpha(210, 214, 220, 0.65) : RGBA::fromFloatAlpha(76, 80, 88, 0.65);
         const RGBA colHover   = darkTheme_ ? RGBA::fromFloatAlpha(255, 255, 255, 0.068): RGBA::fromFloatAlpha(0, 0, 0, 0.045);
@@ -1409,9 +1502,29 @@ private:
         const double gutterW = isSub ? 28.0 : 34.0;
         for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
             const auto& it = rows[i];
+            if (it.kind == RowKind::Header) {
+                const wchar_t* hdr = st.isEnglish ? it.labelEn : it.labelZh;
+                drawTextAA(sf, hdr, it.x + 12.0, it.y + 1.0, it.w - 20.0, it.h, colHeader, DT_LEFT, fontHeader_);
+                continue;
+            }
             if (it.kind == RowKind::Slider) {
-                int pct = std::clamp(st.opacityPct, 20, 100);
-                double frac = static_cast<double>(pct - 20) / 80.0;
+                bool isSpeed = (it.subIdx == 7);
+                double frac = 1.0;
+                wchar_t valBuf[24]{};
+                if (isSpeed) {
+                    bool isClassic = (st.followSpeed == 2);
+                    int spd = isClassic ? 300 : std::clamp(st.followSpeed, 50, 300);
+                    frac = isClassic ? 1.0 : (static_cast<double>(spd - 50) / 250.0);
+                    if (isClassic) {
+                        wcscpy_s(valBuf, st.isEnglish ? L"Classic" : L"经典");
+                    } else {
+                        swprintf_s(valBuf, L"%.1f\x00D7", spd / 100.0);
+                    }
+                } else {
+                    int pct = std::clamp(st.opacityPct, 20, 100);
+                    frac = static_cast<double>(pct - 20) / 80.0;
+                    swprintf_s(valBuf, L"%d%%", pct);
+                }
                 double tx0 = it.x + 12.0;
                 double tx1 = it.x + it.w - 50.0;
                 double trackY = it.y + it.h * 0.5;
@@ -1444,9 +1557,7 @@ private:
                 c.beginPath(); c.arc(thumbX, trackY, innerR, 0.0, TAU);
                 c.setFillStyle(colAccent); c.fill();
 
-                wchar_t pctBuf[16]{};
-                swprintf_s(pctBuf, L"%d%%", pct);
-                drawTextAA(sf, pctBuf, tx1 + 6.0, it.y, 40.0, it.h, colText, DT_RIGHT);
+                drawTextAA(sf, valBuf, tx1 + 4.0, it.y, 44.0, it.h, colText, DT_RIGHT);
                 continue;
             }
 
@@ -1482,9 +1593,17 @@ private:
             }
 
             const wchar_t* lbl = st.isEnglish ? it.labelEn : it.labelZh;
+            wchar_t dynBuf[64]{};
             if (it.kind == RowKind::Action && it.val == 0) {
                 lbl = st.userPaused ? (st.isEnglish ? L"Resume Cat" : L"恢复猫猫")
                                     : (st.isEnglish ? L"Pause Cat"  : L"暂停猫猫");
+            } else if (it.kind == RowKind::Action && it.val == 2) {
+                wchar_t wVer[24]{};
+                size_t vi = 0;
+                for (; cat::kAppVersion[vi] && vi + 1 < std::size(wVer); ++vi) wVer[vi] = static_cast<wchar_t>(cat::kAppVersion[vi]);
+                wVer[vi] = L'\0';
+                swprintf_s(dynBuf, st.isEnglish ? L"Check for Updates (v%s)" : L"检查更新 (v%s)", wVer);
+                lbl = dynBuf;
             }
             double rightPad = (it.kind == RowKind::Submenu) ? 24.0 : 10.0;
             drawTextAA(sf, lbl, it.x + gutterW, it.y, it.w - gutterW - rightPad, it.h, colText, DT_LEFT);
@@ -1527,12 +1646,14 @@ private:
     StateGetter getState_;
     ActionCallback onAction_;
     OpacityCallback onOpacity_;
+    FollowSpeedCallback onFollowSpeed_;
     RECT workRect_{};
     bool excludeCapture_ = false;
     bool useNativeAcrylic_ = false;
     bool showVisible_ = true;
     bool subDraggingSlider_ = false;
     bool opacityDirty_ = false;
+    bool followSpeedDirty_ = false;
 
     double dpi_ = 1.0;
     double padDip_ = 0.0;
@@ -1560,6 +1681,7 @@ private:
     uint32_t* textBits_ = nullptr;
     int textW_ = 0, textH_ = 0;
     HFONT fontMenu_ = nullptr;
+    HFONT fontHeader_ = nullptr;
 };
 
 } // namespace cat

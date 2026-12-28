@@ -2,6 +2,7 @@
 
 #import <Cocoa/Cocoa.h>
 
+#include "../src/app_version.h"
 #include "../src/canvas2d.h"
 
 #include <cmath>
@@ -26,8 +27,8 @@ enum TrayCmd : NSInteger {
     CMD_FPS_30            = 1017,
     CMD_CUR_CATNIP        = 1030,
     CMD_CUR_NATIVE        = 1031,
-    CMD_CUR_CATNIP_STATIC = 1032,
     CMD_CUR_LASER_DOT     = 1033,
+    CMD_CUR_DOT           = 1034,
     CMD_AUTO_FS           = 1035,
     CMD_AUTOSTART         = 1036,
     CMD_HIDE_CAPTURE      = 1037,
@@ -36,10 +37,14 @@ enum TrayCmd : NSInteger {
     CMD_YARN_ALWAYS       = 1040,
     CMD_YARN_HIDE_FILE    = 1041,
     CMD_YARN_OFF          = 1042,
+    CMD_PAWPRINTS         = 1043,
     CMD_LANG_AUTO         = 1045,
     CMD_LANG_ZH           = 1046,
     CMD_LANG_EN           = 1047,
     CMD_OPACITY_RESET     = 1050,
+    CMD_FOLLOW_RESET      = 1051,
+    CMD_FOLLOW_CLASSIC    = 1053,
+    CMD_CHECK_UPDATES     = 1055,
     CMD_TOGGLE            = 1020,
     CMD_EXIT              = 1021,
 };
@@ -48,13 +53,15 @@ struct TrayMenuState {
     int coat = 2;              // 0=Black, 1=Orange, 2=Calico, 3=Jianzhou
     int sizeVal = 78;          // 55, 78, 116
     int opacityPct = 100;      // 20..100 continuous custom opacity
-    int cursorStyle = 0;       // 0=CatnipWand, 1=Native, 2=CatnipStatic, 3=LaserDot
+    int cursorStyle = 0;       // 0=CatnipWand, 1=Native, 3=LaserDot, 4=Dot
     int yarnMode = 1;          // 0=Always, 1=HideOnFileDrag, 2=Disabled
+    int followSpeed = 100;     // 50..300 (0.5x..3.0x continuous) or 2=Classic (v1.0.0)
     int fpsCap = 0;            // 0=Auto, 60, 30
     int langMode = 0;          // 0=Auto, 1=Zh, 2=En
     bool isEnglish = false;
     bool autoPauseFs = true;
     bool funAnims = true;
+    bool showPawprints = false;
     bool textFade = true;
     bool hideCapture = false;
     bool autoStart = false;
@@ -71,10 +78,13 @@ struct TrayMenuState {
 @property (nonatomic, assign) std::function<catmac::TrayMenuState()>* stateGetter;
 @property (nonatomic, assign) std::function<void(NSInteger)>* onCommand;
 @property (nonatomic, assign) std::function<void(int, bool)>* onOpacityChanged;
+@property (nonatomic, assign) std::function<void(int, bool)>* onFollowSpeedChanged;
 @property (nonatomic, assign) std::function<void(bool)>* onMenuVisibility;
 @property (nonatomic, weak) NSTextField* opacityValueLabel;
+@property (nonatomic, weak) NSTextField* followSpeedValueLabel;
 - (void)onMenuItemClicked:(id)sender;
 - (void)onOpacitySliderChanged:(id)sender;
+- (void)onFollowSpeedSliderChanged:(id)sender;
 @end
 
 @implementation CatTrayMenuDelegate
@@ -87,6 +97,15 @@ static NSMenuItem* makeItem(NSString* title, NSInteger tag, id target, BOOL chec
     it.target = enabled ? target : nil;
     it.state = checked ? NSControlStateValueOn : NSControlStateValueOff;
     it.enabled = enabled;
+    return it;
+}
+
+static NSMenuItem* makeSectionHeader(NSString* title) {
+    if (@available(macOS 14.0, *)) {
+        return [NSMenuItem sectionHeaderWithTitle:title];
+    }
+    NSMenuItem* it = [[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
+    it.enabled = NO;
     return it;
 }
 
@@ -187,42 +206,84 @@ static NSMenuItem* makeSubmenu(NSString* title, NSArray<NSMenuItem*>* children) 
     }
 
     [menu addItem:makeSubmenu(en ? @"Cursor Style" : @"指针样式", @[
-        makeItem(en ? @"Catnip Wand (Flex)"    : @"绿色逗猫棒 (弹性)", catmac::CMD_CUR_CATNIP,        self, st.cursorStyle == 0),
-        makeItem(en ? @"Catnip Wand (Static)"  : @"绿色逗猫棒 (静态)", catmac::CMD_CUR_CATNIP_STATIC, self, st.cursorStyle == 2),
-        makeItem(en ? @"Red Laser Dot"         : @"小红点激光笔",      catmac::CMD_CUR_LASER_DOT,     self, st.cursorStyle == 3),
-        makeItem(en ? @"Native macOS Cursor"   : @"保留系统指针",      catmac::CMD_CUR_NATIVE,        self, st.cursorStyle == 1),
+        makeItem(en ? @"Catnip Wand"          : @"绿色逗猫棒",   catmac::CMD_CUR_CATNIP,    self, st.cursorStyle == 0),
+        makeItem(en ? @"Red Laser Dot"        : @"小红点激光笔", catmac::CMD_CUR_LASER_DOT, self, st.cursorStyle == 3),
+        makeItem(en ? @"Black Dot"            : @"黑色圆点",     catmac::CMD_CUR_DOT,       self, st.cursorStyle == 4),
+        makeItem(en ? @"Native macOS Cursor"  : @"保留系统指针", catmac::CMD_CUR_NATIVE,    self, st.cursorStyle == 1),
     ])];
 
-    [menu addItem:makeSubmenu(en ? @"Drag Yarn Ball" : @"拖动毛线球", @[
-        makeItem(en ? @"Hide on File Drag"    : @"拖动文件时隐藏", catmac::CMD_YARN_HIDE_FILE, self, st.yarnMode == 1),
-        makeItem(en ? @"Always Show"          : @"始终显示",       catmac::CMD_YARN_ALWAYS,    self, st.yarnMode == 0),
-        makeItem(en ? @"Off (Push Pose Only)" : @"仅伸爪推动",     catmac::CMD_YARN_OFF,       self, st.yarnMode == 2),
-    ])];
+    [menu addItem:[NSMenuItem separatorItem]];
 
-    [menu addItem:makeSubmenu(en ? @"Frame Rate Cap" : @"刷新率上限", @[
+    // Group 2: Two clean grouped 2-level submenus (1:1 parity with Windows compact layout)
+    {
+        bool isClassic = (st.followSpeed == 2);
+        int curSpd = isClassic ? 300 : std::clamp(st.followSpeed, 50, 300);
+        NSView* spdBox = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 214, 32)];
+
+        NSSlider* spdSlider = [[NSSlider alloc] initWithFrame:NSMakeRect(14, 7, 138, 18)];
+        spdSlider.minValue = 50.0;
+        spdSlider.maxValue = 300.0;
+        spdSlider.doubleValue = static_cast<double>(curSpd);
+        spdSlider.continuous = YES;
+        spdSlider.controlSize = NSControlSizeSmall;
+        spdSlider.target = self;
+        spdSlider.action = @selector(onFollowSpeedSliderChanged:);
+        [spdBox addSubview:spdSlider];
+
+        NSString* spdTxt = isClassic ? (en ? @"Classic" : @"经典")
+                                     : [NSString stringWithFormat:@"%.1f×", curSpd / 100.0];
+        NSTextField* spdLabel = [NSTextField labelWithString:spdTxt];
+        spdLabel.frame = NSMakeRect(154, 7, 48, 18);
+        spdLabel.alignment = NSTextAlignmentRight;
+        spdLabel.font = [NSFont monospacedDigitSystemFontOfSize:12.0 weight:NSFontWeightMedium];
+        spdLabel.textColor = [NSColor labelColor];
+        [spdBox addSubview:spdLabel];
+        self.followSpeedValueLabel = spdLabel;
+
+        NSMenuItem* spdSliderItem = [[NSMenuItem alloc] initWithTitle:@"" action:nil keyEquivalent:@""];
+        spdSliderItem.view = spdBox;
+
+        [menu addItem:makeSubmenu(en ? @"Behavior & Follow" : @"互动与跟随", @[
+            makeSectionHeader(en ? @"Follow Speed" : @"跟随指针速度"),
+            spdSliderItem,
+            makeItem(en ? @"Reset to 1.0×"     : @"恢复默认 (1.0×)",   catmac::CMD_FOLLOW_RESET,   self, st.followSpeed == 100),
+            makeItem(en ? @"Classic"           : @"经典跟手",          catmac::CMD_FOLLOW_CLASSIC, self, isClassic),
+            [NSMenuItem separatorItem],
+            makeSectionHeader(en ? @"Drag Yarn Ball" : @"拖动毛线球"),
+            makeItem(en ? @"Hide on File Drag"    : @"拖动文件时隐藏", catmac::CMD_YARN_HIDE_FILE, self, st.yarnMode == 1),
+            makeItem(en ? @"Always Show"          : @"始终显示",       catmac::CMD_YARN_ALWAYS,    self, st.yarnMode == 0),
+            makeItem(en ? @"Off (Push Pose Only)" : @"仅伸爪推动",     catmac::CMD_YARN_OFF,       self, st.yarnMode == 2),
+        ])];
+    }
+
+    NSString* verStr = [NSString stringWithUTF8String:cat::kAppVersion] ?: @"1.1.5";
+    NSString* updTitle = en ? [NSString stringWithFormat:@"Check for Updates (v%@)", verStr]
+                            : [NSString stringWithFormat:@"检查更新 (v%@)", verStr];
+
+    [menu addItem:makeSubmenu(en ? @"Settings" : @"设置", @[
+        makeSectionHeader(en ? @"Frame Rate Cap" : @"刷新率上限"),
         makeItem(en ? @"Auto (Adaptive)" : @"自动高刷", catmac::CMD_FPS_AUTO, self, st.fpsCap == 0),
         makeItem(@"60 FPS",                              catmac::CMD_FPS_60,   self, st.fpsCap == 60),
         makeItem(@"30 FPS",                              catmac::CMD_FPS_30,   self, st.fpsCap == 30),
-    ])];
-
-    [menu addItem:[NSMenuItem separatorItem]];
-
-    // Group 2: Checkmark toggles
-    [menu addItem:makeItem(en ? @"Auto-Pause in Fullscreen"  : @"全屏/游戏自动静默",     catmac::CMD_AUTO_FS,      self, st.autoPauseFs)];
-    [menu addItem:makeItem(en ? @"Playful Animations"        : @"趣味互动彩蛋",          catmac::CMD_FUN_ANIMS,    self, st.funAnims)];
-    [menu addItem:makeItem(en ? @"Auto-Fade on Text Select"  : @"选字/输入时自动半透明", catmac::CMD_TEXT_FADE,    self, st.textFade)];
-    [menu addItem:makeItem(en ? @"Hide from Screen Capture"  : @"截图/录屏时隐藏",       catmac::CMD_HIDE_CAPTURE, self, st.hideCapture)];
-    [menu addItem:makeItem(en ? @"Launch at Login"           : @"开机自启动",            catmac::CMD_AUTOSTART,    self, st.autoStart)];
-
-    [menu addItem:[NSMenuItem separatorItem]];
-
-    // Group 3: Language + Pause/Resume + Quit
-    [menu addItem:makeSubmenu(en ? @"Language / 语言" : @"语言 / Language", @[
+        [NSMenuItem separatorItem],
+        makeItem(en ? @"Auto-Pause in Fullscreen" : @"全屏/游戏自动静默",     catmac::CMD_AUTO_FS,      self, st.autoPauseFs),
+        makeItem(en ? @"Playful Animations"       : @"趣味互动彩蛋",          catmac::CMD_FUN_ANIMS,    self, st.funAnims),
+        makeItem(en ? @"Walking Pawprints"        : @"走路脚印",              catmac::CMD_PAWPRINTS,    self, st.showPawprints),
+        makeItem(en ? @"Auto-Fade on Text Select" : @"选字/输入时自动半透明", catmac::CMD_TEXT_FADE,    self, st.textFade),
+        makeItem(en ? @"Hide from Screen Capture" : @"截图/录屏时隐藏",       catmac::CMD_HIDE_CAPTURE, self, st.hideCapture),
+        makeItem(en ? @"Launch at Login"          : @"开机自启动",            catmac::CMD_AUTOSTART,    self, st.autoStart),
+        [NSMenuItem separatorItem],
+        makeSectionHeader(en ? @"Language / 语言" : @"语言 / Language"),
         makeItem(en ? @"Auto (System)" : @"跟随系统", catmac::CMD_LANG_AUTO, self, st.langMode == 0),
         makeItem(@"简体中文",                          catmac::CMD_LANG_ZH,   self, st.langMode == 1),
         makeItem(@"English",                           catmac::CMD_LANG_EN,   self, st.langMode == 2),
+        [NSMenuItem separatorItem],
+        makeItem(updTitle, catmac::CMD_CHECK_UPDATES, self, NO),
     ])];
 
+    [menu addItem:[NSMenuItem separatorItem]];
+
+    // Group 3: Pause/Resume + Quit
     NSString* pauseTitle = st.userPaused ? (en ? @"Resume Cat" : @"恢复猫猫")
                                          : (en ? @"Pause Cat"  : @"暂停猫猫");
     [menu addItem:makeItem(pauseTitle, catmac::CMD_TOGGLE, self, NO)];
@@ -249,6 +310,19 @@ static NSMenuItem* makeSubmenu(NSString* title, NSArray<NSMenuItem*>* children) 
     }
 }
 
+- (void)onFollowSpeedSliderChanged:(id)sender {
+    NSSlider* slider = (NSSlider*)sender;
+    int spd = std::clamp(static_cast<int>(std::lround(slider.doubleValue / 10.0)) * 10, 50, 300);
+    if (self.followSpeedValueLabel) {
+        self.followSpeedValueLabel.stringValue = [NSString stringWithFormat:@"%.1f×", spd / 100.0];
+    }
+    NSEvent* ev = [NSApp currentEvent];
+    bool isFinal = (!ev || ev.type == NSEventTypeLeftMouseUp || ev.type == NSEventTypeOtherMouseUp);
+    if (self.onFollowSpeedChanged && *self.onFollowSpeedChanged) {
+        (*self.onFollowSpeedChanged)(spd, isFinal);
+    }
+}
+
 @end
 
 namespace catmac {
@@ -262,10 +336,12 @@ public:
     void create(std::function<TrayMenuState()> getter,
                 std::function<void(NSInteger)> onCmd,
                 std::function<void(int, bool)> onOpacity,
+                std::function<void(int, bool)> onFollowSpeed,
                 std::function<void(bool)> onVis) {
         stateGetter_ = std::move(getter);
         onCommand_ = std::move(onCmd);
         onOpacityChanged_ = std::move(onOpacity);
+        onFollowSpeedChanged_ = std::move(onFollowSpeed);
         onVisibility_ = std::move(onVis);
 
         statusItem_ = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
@@ -279,6 +355,7 @@ public:
         delegate_.stateGetter = &stateGetter_;
         delegate_.onCommand = &onCommand_;
         delegate_.onOpacityChanged = &onOpacityChanged_;
+        delegate_.onFollowSpeedChanged = &onFollowSpeedChanged_;
         delegate_.onMenuVisibility = &onVisibility_;
 
         menu_ = [[NSMenu alloc] initWithTitle:@"CatCursor"];
@@ -376,6 +453,7 @@ private:
     std::function<TrayMenuState()> stateGetter_;
     std::function<void(NSInteger)> onCommand_;
     std::function<void(int, bool)> onOpacityChanged_;
+    std::function<void(int, bool)> onFollowSpeedChanged_;
     std::function<void(bool)> onVisibility_;
 };
 

@@ -19,7 +19,7 @@ Inspired by [SpaceX-Vision/CatCursor](https://github.com/SpaceX-Vision/CatCursor
 
 ## Architecture & Performance Comparison
 
-Windows and macOS share the exact same **pure C++20 software rendering pipeline and 21-clip state machine** (`canvas2d.h`, `cat_pose.h`, `cat_clips.h`, `cat_rig.h`, `cat_controller.h`, `yarn.h`, `laser.h`):
+Windows and macOS share the exact same **pure C++20 software rendering pipeline and 22-clip state machine** (`canvas2d.h`, `cat_pose.h`, `cat_clips.h`, `cat_rig.h`, `cat_controller.h`, `yarn.h`, `laser.h`):
 
 | Metric | Original (C# WPF + WebView2) | CatCursor Native · Windows (Win32) | CatCursor Native · macOS Universal (Cocoa) |
 | --- | --- | --- | --- |
@@ -36,20 +36,24 @@ Windows and macOS share the exact same **pure C++20 software rendering pipeline 
 
 1. **Windows**: Unzip `CatCursor-Windows-x64.zip` and double-click `CatCursor.exe`. A minimalist cat icon appears in the system tray (double-click to pause/resume, right-click for the menu).
 2. **macOS**: Unzip `CatCursor-macOS-Universal.zip` and double-click `CatCursor.app` (or move it to `/Applications`). A template cat icon appears in the top menu bar — works out of the box with **zero extra macOS permissions required**.
-3. **Tray / Menu Bar Settings** (native Windows 11 DWM Acrylic cascading flyout with Win10/7 frosted fallback; native macOS `NSStatusBar` cascading `NSMenu`; releases buffers on close for **0 MiB VRAM**):
+3. **Tray / Menu Bar Settings** (compact 8-row main menu with clean 2-level cascades: native Windows 11 DWM Acrylic flyout with Win10/7 frosted fallback; native macOS `NSStatusBar` `NSMenu`; releases buffers on close for **0 MiB VRAM**):
    - **Cat Coat (submenu)**: **Black / Orange / Calico / Jianzhou** (default: Calico).
    - **Cat Size (submenu)**: **Small / Medium / Large**.
    - **Opacity (submenu)**: Continuous **20%–100% live-preview slider** + `Reset to 100%` action, acting as a global ceiling for both the cat and yarn ball (automatically persisted).
-   - **Cursor Style (submenu)**: `Catnip Wand (Flex)` (elastic green wand, default) / `Catnip Wand (Static)` (low-overhead wand) / `Red Laser Dot` / `Native Cursor` (keeps system cursor; automatically shows matching sticker resize arrows on window borders).
-   - **Drag Yarn Ball (submenu)**: `Hide on File Drag` (default — hides the yarn ball during Explorer/Finder/desktop file drags while keeping the cursor visible and showing a cute front-paw push pose) / `Always Show` / `Off (Push Pose Only)` (no yarn ball on any drag, `Stretch` push animation only).
-   - **Frame Rate Cap (submenu)**: `Auto (Adaptive)` (up to 120 Hz with CPU headroom) / `60 FPS` / `30 FPS`.
-   - **Checkmark Toggles**:
+   - **Cursor Style (submenu)**: `Catnip Wand` (elastic green wand, default) / `Red Laser Dot` / `Black Dot` (minimal sticker dot) / `Native Cursor` (keeps system cursor; automatically shows matching sticker resize arrows on window borders).
+   - **Behavior & Follow (grouped submenu)**:
+     - **Follow Speed**: Continuous **`0.5×–3.0×`** live slider + `Reset to 1.0×` and `Classic` (tight instant-leash tracking; may jump on sharp flicks). Applies immediately without changing OS pointer speed or frame rate cap.
+     - **Drag Yarn Ball**: `Hide on File Drag` (default — hides the yarn ball during Explorer/Finder/desktop file drags while keeping the cursor visible and showing a cute front-paw push pose) / `Always Show` / `Off (Push Pose Only)` (no yarn ball on any drag, `Stretch` push animation only).
+   - **Settings (grouped submenu)**:
+     - **Frame Rate Cap**: `Auto (Adaptive)` (up to 120 Hz with CPU headroom) / `60 FPS` / `30 FPS`.
      - **Auto-Pause in Fullscreen** (default on): Automatically hides the cat, restores the system cursor, and pauses high-rate polling (0% CPU) during fullscreen games or fullscreen video players (on macOS, fullscreen browsers/IDEs keep showing the cat normally).
-     - **Playful Animations** (default on): Enables all zero-overhead easter-egg animations (loading spinner, triple-click/wake meow, pounce butt-wiggle, big stretch, head shake, paw grooming & tail chase, Copy note carry / Paste toss, taskbar/Dock edge perch, head-boop startle).
+     - **Playful Animations** (default on): Enables all zero-overhead easter-egg animations (loading spinner, triple-click/wake meow, pounce butt-wiggle, big stretch, screen-edge upright wall stretch, head shake, paw grooming & tail chase, Copy note carry / Paste toss, taskbar/Dock edge perch, head-boop startle).
+     - **Walking Pawprints** (default off): Leaves delicate translucent pink blossom pawprints on the desktop at each real footstep touchdown and softly fades them out (zero overhead when off).
      - **Auto-Fade on Text Select** (default on): Gently fades the cat to ~49% over I-beam text areas, **~31% while actively typing (zero keyboard hook, compatible with Windows "Hide pointer while typing")**, ~23% while drag-selecting text (hiding the yarn ball), and dynamically **yields behind IME candidate bars** (macOS Apple Pinyin/SCIM, Sogou, WeType, Squirrel; Windows Sogou, WeType, Weasel, iFlyIME, QQ/Baidu, TSF) while fading to ~12% on overlap.
      - **Hide from Screen Capture** (default off): Uses Windows `WDA_EXCLUDEFROMCAPTURE` / macOS `NSWindowSharingNone` so the cat, yarn ball, and menu stay visible to your eyes but invisible in screenshots, OBS recordings, and screen sharing.
      - **Launch at Startup / Login** (default off): Registers a per-user entry (`HKCU\...\CurrentVersion\Run\CatCursor` on Windows; `~/Library/LaunchAgents/com.catcursor.native.plist` on macOS) and cleans it up when toggled off.
-   - **Language / 语言 (submenu)**: `Auto (System)` (Simplified Chinese on Chinese OS, English on all others) / `简体中文` / `English`.
+     - **Language / 语言**: `Auto (System)` (Simplified Chinese on Chinese OS, English on all others) / `简体中文` / `English`.
+     - **Check for Updates**: Displays the current version and checks GitHub Releases on demand with zero background network activity or idle memory overhead.
    - **Bottom Actions**: **Pause Cat / Resume Cat** and **Exit / Quit**.
 4. **Portable Persistence**: Settings are saved in `preferences.txt` beside the app, with an automatic OS-native fallback (`HKCU\Software\CatCursor` on Windows / `NSUserDefaults` on macOS) so preferences persist even from read-only folders.
 

@@ -7,8 +7,8 @@ DIST_DIR="$PROJ_DIR/dist_mac"
 mkdir -p "$BUILD_DIR" "$DIST_DIR"
 
 MIN_MACOS="12.0"
-APP_VERSION="${APP_VERSION:-1.1.4}"
-APP_BUILD="${APP_BUILD:-114}"
+APP_VERSION="${APP_VERSION:-1.1.5}"
+APP_BUILD="${APP_BUILD:-115}"
 COMMON_FLAGS=(
   -std=c++20
   -O3
@@ -20,6 +20,7 @@ COMMON_FLAGS=(
   -Wextra
   -Wno-unused-parameter
   -mmacosx-version-min="$MIN_MACOS"
+  -DCATCURSOR_VERSION_STR=\"${APP_VERSION}\"
   -DNDEBUG
 )
 FRAMEWORKS=(

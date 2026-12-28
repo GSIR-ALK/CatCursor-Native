@@ -201,6 +201,16 @@ public:
         }
     }
 
+    // Zero-allocation hardware opacity update (used for fading pawprints without recreating CGImage!)
+    void setAlpha(uint8_t alpha) {
+        if (!panel_ || !visible_ || alpha == lastAlpha_) return;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        panel_.alphaValue = static_cast<CGFloat>(alpha) / 255.0;
+        [CATransaction commit];
+        lastAlpha_ = alpha;
+    }
+
     // Present Canvas2D's rendered CPU buffer onto the floating panel.
     bool present(double cgX, double cgY, double dipW, double dipH, double backingScale, uint8_t alpha = 255) {
         if (!panel_ || !layer_ || !bitmapCtx_ || w_ <= 0 || h_ <= 0) return false;

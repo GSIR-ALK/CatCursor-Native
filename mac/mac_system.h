@@ -270,6 +270,14 @@ inline bool isActiveFileDragSince(NSInteger startCount, bool startedInFileArea) 
     }
 }
 
+// True if any active macOS display contains the global CoreGraphics point (cgX, cgY).
+// Used to avoid false WallStretch triggers on multi-monitor interior seams!
+inline bool hasDisplayAtCgPoint(double cgX, double cgY) {
+    CGDirectDisplayID disp = kCGNullDirectDisplay;
+    uint32_t count = 0;
+    return (CGGetDisplaysWithPoint(CGPointMake(cgX, cgY), 1, &disp, &count) == kCGErrorSuccess && count > 0);
+}
+
 inline MonitorMetrics queryMonitorForCgPoint(double cgX, double cgY) {
     MonitorMetrics m{};
     @autoreleasepool {

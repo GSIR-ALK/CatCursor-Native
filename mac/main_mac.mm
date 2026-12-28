@@ -4,6 +4,7 @@
 #import <Carbon/Carbon.h>
 #import <ApplicationServices/ApplicationServices.h>
 
+#include "../src/app_version.h"
 #include "../src/canvas2d.h"
 #include "../src/cat_pose.h"
 #include "../src/cat_clips.h"
@@ -100,6 +101,25 @@ struct MouseRing {
     }
 };
 
+// Captures GitHub releases/latest 302 Location header without following redirect (0 API rate-limit, 0 JSON)
+@interface CatUpdateRedirectBlocker : NSObject <NSURLSessionTaskDelegate>
+@property (nonatomic, copy) NSString* capturedLocation;
+@end
+
+@implementation CatUpdateRedirectBlocker
+- (void)URLSession:(NSURLSession*)session
+              task:(NSURLSessionTask*)task
+willPerformHTTPRedirection:(NSHTTPURLResponse*)response
+        newRequest:(NSURLRequest*)request
+ completionHandler:(void (^)(NSURLRequest* _Nullable))completionHandler {
+    (void)session; (void)task; (void)response;
+    if (request && request.URL) {
+        self.capturedLocation = request.URL.absoluteString;
+    }
+    completionHandler(nil);
+}
+@end
+
 struct MacApp;
 MacApp* g_app = nullptr;
 
@@ -108,6 +128,16 @@ struct MacApp {
     cat::RasterScratch sharedScratch;
     catmac::MacLayeredSprite catWin;
     catmac::MacLayeredSprite yarnWin;
+    struct PawprintSlot {
+        catmac::MacLayeredSprite win;
+        bool active = false;
+        double bornMs = 0.0;
+        uint8_t lastAlpha = 0;
+    };
+    static constexpr int PAW_POOL_SIZE = 6;
+    static constexpr double PAW_LIFE_MS = 1450.0;
+    PawprintSlot pawPool[PAW_POOL_SIZE]{};
+    int pawNextIdx = 0;
     catmac::MacCursorManager cursorMgr;
     catmac::MacTrayMenu trayMenu;
     cat::CatRig rig;
@@ -137,13 +167,17 @@ struct MacApp {
     int sizeVal = 78;
     int opacityPct = 100; // Global opacity ceiling: continuous 20..100%
     bool opacityDirty = false;
+    bool followSpeedDirty = false;
     int fpsCap = 0; // 0=Auto (up to 120Hz ProMotion + CPU headroom), 60, 30
+    int followSpeed = cat::kFollowSpeedDefault; // 50..300 (0.5x..3.0x continuous) or 2=Classic (v1.0.0)
+    std::atomic<bool> updateCheckRunning{false};
     cat::CursorStyle cursorStyle = cat::CursorStyle::CatnipWand;
     YarnMode yarnMode = YarnMode::HideOnFileDrag;
     LangMode langMode = LangMode::Auto;
     bool autoPauseFullscreen = true;
     bool hideFromCapture = false;
     bool funAnimations = true;
+    bool showPawprints = false; // default OFF; toggleable in Settings
     bool fadeOnTextSelect = true;
     bool userPaused = false;
     bool autoPaused = false;
@@ -187,6 +221,9 @@ struct MacApp {
     bool hasOrigin = false;
     double dragOriginX = 0.0, dragOriginY = 0.0;
     double dragDownMs = 0.0;
+    bool dragSeenHwDown = false;
+    bool dragFromHook = false;
+    int selfTestLeftDown = -1; // -1=default(follow hasOrigin in selfTest), 0=up, 1=down
     NSInteger dragPbCountAtDown = 0;
     bool dragOriginIsFileArea = false;
     bool dragOriginIsResizeBorder = false;
@@ -271,7 +308,10 @@ struct MacApp {
             sizeVal = s;
         }
         int fc = 0; if (f >> fc && (fc == 0 || fc == 30 || fc == 60)) fpsCap = fc;
-        int cs = 0; if (f >> cs && (cs >= 0 && cs <= 3)) cursorStyle = static_cast<cat::CursorStyle>(cs);
+        int cs = 0;
+        if (f >> cs && (cs >= 0 && cs <= 4)) {
+            cursorStyle = (cs == 2) ? cat::CursorStyle::CatnipWand : static_cast<cat::CursorStyle>(cs);
+        }
         int af = 1; if (f >> af && (af == 0 || af == 1)) autoPauseFullscreen = (af != 0);
         int ym = 1; if (f >> ym && (ym >= 0 && ym <= 2)) yarnMode = static_cast<YarnMode>(ym);
         int hc = 0; if (f >> hc && (hc == 0 || hc == 1)) hideFromCapture = (hc != 0);
@@ -279,6 +319,12 @@ struct MacApp {
         int tf = 1; if (f >> tf && (tf == 0 || tf == 1)) fadeOnTextSelect = (tf != 0);
         int lm = 0; if (f >> lm && (lm >= 0 && lm <= 2)) langMode = static_cast<LangMode>(lm);
         int op = 100; if (f >> op && (op >= 20 && op <= 100)) opacityPct = op;
+        int fs = cat::kFollowSpeedDefault;
+        if (f >> fs && (fs == 0 || fs == 1 || fs == cat::kFollowSpeedClassic ||
+                        (fs >= cat::kFollowSpeedMinPct && fs <= cat::kFollowSpeedMaxPct))) {
+            followSpeed = cat::normalizeFollowSpeed(fs);
+        }
+        int sp = 0; if (f >> sp && (sp == 0 || sp == 1)) showPawprints = (sp != 0);
         catAlpha = catAlphaTarget = 255.0 * (opacityPct / 100.0);
         return true;
     }
@@ -294,7 +340,9 @@ struct MacApp {
           << (funAnimations ? 1 : 0) << "\n"
           << (fadeOnTextSelect ? 1 : 0) << "\n"
           << static_cast<int>(langMode) << "\n"
-          << opacityPct << "\n";
+          << opacityPct << "\n"
+          << static_cast<int>(followSpeed) << "\n"
+          << (showPawprints ? 1 : 0) << "\n";
         f.flush();
         return f.good();
     }
@@ -310,7 +358,9 @@ struct MacApp {
             NSInteger fc = [ud integerForKey:@"CatCursor.FpsCap"];
             if (fc == 0 || fc == 30 || fc == 60) fpsCap = static_cast<int>(fc);
             NSInteger cur = [ud integerForKey:@"CatCursor.CursorStyle"];
-            if (cur >= 0 && cur <= 3) cursorStyle = static_cast<cat::CursorStyle>(cur);
+            if (cur >= 0 && cur <= 4) {
+                cursorStyle = (cur == 2) ? cat::CursorStyle::CatnipWand : static_cast<cat::CursorStyle>(cur);
+            }
             if ([ud objectForKey:@"CatCursor.AutoPauseFullscreen"])
                 autoPauseFullscreen = [ud boolForKey:@"CatCursor.AutoPauseFullscreen"];
             NSInteger ym = [ud integerForKey:@"CatCursor.YarnMode"];
@@ -327,6 +377,15 @@ struct MacApp {
                 NSInteger op = [ud integerForKey:@"CatCursor.OpacityPct"];
                 if (op >= 20 && op <= 100) opacityPct = static_cast<int>(op);
             }
+            if ([ud objectForKey:@"CatCursor.FollowSpeed"]) {
+                NSInteger fs = [ud integerForKey:@"CatCursor.FollowSpeed"];
+                if (fs == 0 || fs == 1 || fs == cat::kFollowSpeedClassic ||
+                    (fs >= cat::kFollowSpeedMinPct && fs <= cat::kFollowSpeedMaxPct)) {
+                    followSpeed = cat::normalizeFollowSpeed(static_cast<int>(fs));
+                }
+            }
+            if ([ud objectForKey:@"CatCursor.ShowPawprints"])
+                showPawprints = [ud boolForKey:@"CatCursor.ShowPawprints"];
             catAlpha = catAlphaTarget = 255.0 * (opacityPct / 100.0);
             return true;
         }
@@ -347,6 +406,8 @@ struct MacApp {
             [ud setBool:fadeOnTextSelect forKey:@"CatCursor.FadeOnTextSelect"];
             [ud setInteger:static_cast<NSInteger>(langMode) forKey:@"CatCursor.Language"];
             [ud setInteger:opacityPct forKey:@"CatCursor.OpacityPct"];
+            [ud setInteger:static_cast<NSInteger>(followSpeed) forKey:@"CatCursor.FollowSpeed"];
+            [ud setBool:showPawprints forKey:@"CatCursor.ShowPawprints"];
             [ud synchronize];
         }
     }
@@ -368,6 +429,103 @@ struct MacApp {
         catWin.setExcludeFromCapture(hideFromCapture);
         yarnWin.setExcludeFromCapture(hideFromCapture);
         cursorMgr.setExcludeFromCapture(hideFromCapture);
+        for (auto& s : pawPool) {
+            if (s.win.panel()) s.win.setExcludeFromCapture(hideFromCapture);
+        }
+    }
+
+    bool hasActivePawprints() const {
+        for (const auto& s : pawPool) if (s.active) return true;
+        return false;
+    }
+
+    void clearPawprints(bool destroyPanels = false) {
+        for (auto& s : pawPool) {
+            s.active = false;
+            s.lastAlpha = 0;
+            if (destroyPanels) s.win.destroy();
+            else s.win.hide(true);
+        }
+    }
+
+    void spawnPawprint(double dipX, double dipY, double angle, double scale, double now) {
+        if (!showPawprints || suspended || closing) return;
+        int slotIdx = -1;
+        for (int i = 0; i < PAW_POOL_SIZE; ++i) {
+            int cand = (pawNextIdx + i) % PAW_POOL_SIZE;
+            if (!pawPool[cand].active) { slotIdx = cand; break; }
+        }
+        if (slotIdx < 0) slotIdx = pawNextIdx;
+        pawNextIdx = (slotIdx + 1) % PAW_POOL_SIZE;
+
+        auto& slot = pawPool[slotIdx];
+        if (!slot.win.panel()) {
+            if (!slot.win.create(catWin.level())) return;
+            slot.win.setExcludeFromCapture(hideFromCapture);
+        }
+        slot.win.setLevel(catWin.level());
+
+        double boxDip = (sizeVal <= 55) ? 22.0 : (sizeVal <= 78 ? 26.0 : 32.0);
+        int physSz = std::max(24, static_cast<int>(std::lround(boxDip * backingScale)));
+        slot.win.canvas().setScratch(&sharedScratch);
+        slot.win.ensureSize(physSz, physSz);
+
+        auto& pctx = slot.win.canvas();
+        pctx.resetState();
+        pctx.clear();
+        pctx.save();
+        pctx.scale(backingScale, backingScale);
+        cat::CatRig::drawPawprint(pctx, boxDip * 0.5, boxDip * 0.5, angle, scale);
+        pctx.restore();
+
+        slot.bornMs = now;
+        slot.active = true;
+        uint8_t initAlpha = static_cast<uint8_t>(std::lround(std::clamp(0.18 * (catAlpha / 255.0) * 120.0, 4.0, 128.0)));
+        slot.win.present(monRect.left + dipX - boxDip * 0.5, monRect.top + dipY - boxDip * 0.5,
+                         boxDip, boxDip, backingScale, initAlpha);
+        slot.lastAlpha = initAlpha;
+        auto& backWin = (yarnActive && yarnWin.visible() && yarnZState == 1) ? yarnWin : catWin;
+        slot.win.placeBehind(backWin);
+    }
+
+    void updatePawprints(double now) {
+        if (!showPawprints) {
+            if (hasActivePawprints()) clearPawprints(true);
+            return;
+        }
+        double alphaCeiling = 136.0 * std::clamp(catAlpha / 255.0, 0.0, 1.0);
+        for (auto& slot : pawPool) {
+            if (!slot.active) continue;
+            double age = now - slot.bornMs;
+            if (age >= PAW_LIFE_MS || age < -50.0) {
+                slot.active = false;
+                slot.lastAlpha = 0;
+                slot.win.hide(true);
+                continue;
+            }
+            double env = 1.0;
+            if (age < 70.0) {
+                double u = std::clamp(age / 70.0, 0.0, 1.0);
+                env = u * u * (3.0 - 2.0 * u);
+            } else if (age > 300.0) {
+                double u = std::clamp((age - 300.0) / (PAW_LIFE_MS - 300.0), 0.0, 1.0);
+                double rem = 1.0 - u;
+                env = rem * rem * (1.0 + 0.35 * u);
+            }
+            uint8_t a = static_cast<uint8_t>(std::lround(std::clamp(env * alphaCeiling, 0.0, 148.0)));
+            if (a <= 1) {
+                if (age > 300.0) {
+                    slot.active = false;
+                    slot.lastAlpha = 0;
+                    slot.win.hide(true);
+                }
+                continue;
+            }
+            if (a != slot.lastAlpha) {
+                slot.win.setAlpha(a);
+                slot.lastAlpha = a;
+            }
+        }
     }
 
     void syncYarnZOrder(bool wantYarnInFront, bool force = false) {
@@ -529,6 +687,7 @@ struct MacApp {
         if (!ctrl) {
             ctrl = std::make_unique<cat::CatController>(dipX, dipY, sizeVal / 100.0, false);
             ctrl->setBounds(viewW, viewH);
+            ctrl->setFollowSpeed(followSpeed);
             ctrl->setFunAnimations(funAnimations);
             lastTickMs = now - 16.0;
         }
@@ -614,6 +773,8 @@ struct MacApp {
 
     void releaseBallFromInput(double cgX, double cgY, double now) {
         hasOrigin = false;
+        dragSeenHwDown = false;
+        dragFromHook = false;
         dragOriginIsFileArea = false;
         dragOriginIsResizeBorder = false;
         dragResizeKind = -1;
@@ -650,7 +811,7 @@ struct MacApp {
         return catmac::isActiveFileDragSince(dragPbCountAtDown, dragOriginIsFileArea);
     }
 
-    void onLeftButtonDown(double cgX, double cgY, double now) {
+    void onLeftButtonDown(double cgX, double cgY, double now, bool fromHook = true) {
         if (!selfTest) cursorMgr.onMouseClick(now);
         updateMonitorFor(cgX, cgY);
         double dipX = cgX - monRect.left;
@@ -662,6 +823,10 @@ struct MacApp {
         dragOriginX = cgX;
         dragOriginY = cgY;
         dragDownMs = now;
+        dragFromHook = fromHook;
+        bool hwDown = selfTest ? (selfTestLeftDown >= 0 ? selfTestLeftDown > 0 : true)
+                               : catmac::isLeftMouseButtonDown();
+        dragSeenHwDown = (!fromHook) || hwDown;
         dragPbCountAtDown = selfTest ? 0 : catmac::getDragPasteboardChangeCount();
         curSysCursor = selfTest ? catmac::SystemCursorState{true, false, false, -1}
                                 : cursorMgr.classifySystemCursor();
@@ -696,7 +861,12 @@ struct MacApp {
                 case MouseEvKind::LeftDown:
                     lastHookClickMs = now;
                     prevLeftBtnDown = true;
-                    if (!hasOrigin) onLeftButtonDown(ev.cgX, ev.cgY, now);
+                    if (hasOrigin && !dragFromHook && (now - dragDownMs < 150.0)) {
+                        dragFromHook = true;
+                    } else {
+                        if (hasOrigin) releaseBallFromInput(ev.cgX, ev.cgY, now);
+                        onLeftButtonDown(ev.cgX, ev.cgY, now, true);
+                    }
                     break;
                 case MouseEvKind::LeftUp:
                     lastHookClickMs = now;
@@ -731,13 +901,14 @@ struct MacApp {
     void pollPointer(double cgX, double cgY, double now) {
         // Zero-permission hardware mouse button edge detection guarantees drags/clicks ALWAYS work
         // even if TCC / Secure Input / Input Monitoring blocks CGEventTap or NSEvent global monitor!
-        bool leftBtnDown = selfTest ? hasOrigin : catmac::isLeftMouseButtonDown();
+        bool leftBtnDown = selfTest ? (selfTestLeftDown >= 0 ? selfTestLeftDown > 0 : hasOrigin)
+                                    : catmac::isLeftMouseButtonDown();
         if (!selfTest) {
             if (leftBtnDown && !prevLeftBtnDown) {
                 prevLeftBtnDown = true;
                 cursorMgr.onMouseClick(now);
                 if (!hasOrigin && !menuOpen) {
-                    onLeftButtonDown(cgX, cgY, now);
+                    onLeftButtonDown(cgX, cgY, now, false);
                 }
             } else if (!leftBtnDown && prevLeftBtnDown) {
                 prevLeftBtnDown = false;
@@ -766,7 +937,8 @@ struct MacApp {
         }
 
         if (hasOrigin) {
-            if (!leftBtnDown) {
+            if (leftBtnDown) dragSeenHwDown = true;
+            if (dragSeenHwDown && !leftBtnDown) {
                 releaseBallFromInput(cgX, cgY, now);
             } else if (dragging) {
                 if (!selfTest) curSysCursor = cursorMgr.classifySystemCursor();
@@ -926,6 +1098,28 @@ struct MacApp {
             ctrl->setEdgePerch(nearBottomDock);
         } else if (!selfTest) {
             ctrl->setEdgePerch(false);
+        }
+
+        // 9) Outer left/right physical screen edge check for upright WallStretch (zero false triggers on multi-monitor seams!)
+        if (!selfTest && funAnimations) {
+            int wallSide = 0;
+            bool hasHeadroom = (p.y >= 140.0 * p.scale);
+            if (hasHeadroom) {
+                double edgeZone = std::max(54.0, 68.0 * p.scale);
+                bool nearLeft  = (p.hotX <= edgeZone) && (p.x <= edgeZone + 48.0 * p.scale);
+                bool nearRight = (p.hotX >= viewW - edgeZone) && (p.x >= viewW - edgeZone - 48.0 * p.scale);
+                if (nearLeft || nearRight) {
+                    double probeY = std::clamp(monRect.top + p.y, monRect.top + 10.0, monRect.bottom - 10.0);
+                    if (nearLeft) {
+                        if (!catmac::hasDisplayAtCgPoint(monRect.left - 16.0, probeY)) wallSide = -1;
+                    } else if (nearRight) {
+                        if (!catmac::hasDisplayAtCgPoint(monRect.right + 16.0, probeY)) wallSide = 1;
+                    }
+                }
+            }
+            ctrl->setWallEdge(wallSide);
+        } else if (!selfTest) {
+            ctrl->setWallEdge(0);
         }
 
         updateWandBend(p.hotX, p.hotY, dt, now);
@@ -1098,6 +1292,15 @@ struct MacApp {
             }
         }
 
+        // Scheme B real screen-anchored walking pawprints (spawn on exact touchdown, hardware-alpha fade)
+        if (showPawprints && p.footprintCount > 0 && !textSelecting && !typingActive && !imeOverlapCat) {
+            for (int fi = 0; fi < p.footprintCount; ++fi) {
+                const auto& fp = p.footprints[fi];
+                spawnPawprint(fp.x, fp.y, fp.angle, fp.scale, now);
+            }
+        }
+        updatePawprints(now);
+
         if (now - lastTopmostMs > 2500.0 && !menuOpen) {
             lastTopmostMs = now;
             reassertTopmost();
@@ -1118,8 +1321,10 @@ struct MacApp {
                 auto& backWin  = (yarnZState == 2) ? catWin  : yarnWin;
                 frontWin.ensureTopmost();
                 backWin.placeBehind(frontWin);
+                for (auto& s : pawPool) if (s.active && s.win.visible()) s.win.placeBehind(backWin);
             } else {
                 catWin.ensureTopmost();
+                for (auto& s : pawPool) if (s.active && s.win.visible()) s.win.placeBehind(catWin);
             }
         }
         cursorMgr.ensureTopmost();
@@ -1128,9 +1333,11 @@ struct MacApp {
     void armNextTimer(double now) {
         if (!animTimer || suspended || closing) return;
         bool alphaFading = (std::fabs(catAlpha - catAlphaTarget) > 1.5);
+        bool pawFading = hasActivePawprints();
         int tier = (ctrl && !yarnActive && !isWandSettling() && !alphaFading &&
                     !cursorMgr.isClickWatchActive(now) && (now - lastMoveMs > 350.0))
                        ? ctrl->motionTier() : 0;
+        if (pawFading && tier > 1) tier = 1;
         int monitorCap = std::clamp(monHz, 60, 120);
         int budgetHz = std::clamp(static_cast<int>(420.0 / std::max(avgRenderMs, 1.0)), 30, monitorCap);
         int activeHz = (fpsCap > 0) ? fpsCap : budgetHz;
@@ -1159,11 +1366,13 @@ struct MacApp {
         st.opacityPct = opacityPct;
         st.cursorStyle = static_cast<int>(cursorStyle);
         st.yarnMode = static_cast<int>(yarnMode);
+        st.followSpeed = static_cast<int>(followSpeed);
         st.fpsCap = fpsCap;
         st.langMode = static_cast<int>(langMode);
         st.isEnglish = useEnglish();
         st.autoPauseFs = autoPauseFullscreen;
         st.funAnims = funAnimations;
+        st.showPawprints = showPawprints;
         st.textFade = fadeOnTextSelect;
         st.hideCapture = hideFromCapture;
         st.autoStart = catmac::isAutoStartEnabled();
@@ -1192,6 +1401,13 @@ struct MacApp {
                 savePrefs();
                 redrawNow = true;
                 break;
+            case catmac::CMD_FOLLOW_RESET:
+            case catmac::CMD_FOLLOW_CLASSIC:
+                followSpeed = (cmdId == catmac::CMD_FOLLOW_CLASSIC) ? cat::kFollowSpeedClassic : cat::kFollowSpeedDefault;
+                followSpeedDirty = false;
+                if (ctrl) ctrl->setFollowSpeed(followSpeed);
+                savePrefs();
+                break;
             case catmac::CMD_FPS_AUTO:      fpsCap = 0;    savePrefs(); break;
             case catmac::CMD_FPS_60:        fpsCap = 60;   savePrefs(); break;
             case catmac::CMD_FPS_30:        fpsCap = 30;   savePrefs(); break;
@@ -1212,13 +1428,13 @@ struct MacApp {
                 wandQx = wandQy = 0; wandInited = false;
                 savePrefs(); redrawNow = true;
                 break;
-            case catmac::CMD_CUR_CATNIP_STATIC:
-                cursorStyle = cat::CursorStyle::CatnipWandStatic;
+            case catmac::CMD_CUR_LASER_DOT:
+                cursorStyle = cat::CursorStyle::LaserDot;
                 wandBx = wandBy = wandBvx = wandBvy = 0.0; wandQx = wandQy = 0; wandInited = false;
                 savePrefs(); redrawNow = true;
                 break;
-            case catmac::CMD_CUR_LASER_DOT:
-                cursorStyle = cat::CursorStyle::LaserDot;
+            case catmac::CMD_CUR_DOT:
+                cursorStyle = cat::CursorStyle::Dot;
                 wandBx = wandBy = wandBvx = wandBvy = 0.0; wandQx = wandQy = 0; wandInited = false;
                 savePrefs(); redrawNow = true;
                 break;
@@ -1244,6 +1460,11 @@ struct MacApp {
                 if (ctrl) ctrl->setFunAnimations(funAnimations);
                 savePrefs(); redrawNow = true;
                 break;
+            case catmac::CMD_PAWPRINTS:
+                showPawprints = !showPawprints;
+                if (!showPawprints) clearPawprints(true);
+                savePrefs();
+                break;
             case catmac::CMD_TEXT_FADE:
                 fadeOnTextSelect = !fadeOnTextSelect;
                 if (!fadeOnTextSelect) {
@@ -1262,6 +1483,9 @@ struct MacApp {
             case catmac::CMD_AUTOSTART:
                 catmac::setAutoStart(!catmac::isAutoStartEnabled());
                 break;
+            case catmac::CMD_CHECK_UPDATES:
+                triggerUpdateCheck();
+                break;
             case catmac::CMD_TOGGLE:
                 togglePause();
                 break;
@@ -1274,6 +1498,80 @@ struct MacApp {
             renderFrame(now);
             armNextTimer(now);
         }
+    }
+
+    void triggerUpdateCheck() {
+        if (selfTest || closing) return;
+        if (updateCheckRunning.exchange(true, std::memory_order_acq_rel)) return;
+
+        BOOL en = useEnglish() ? YES : NO;
+        NSURLSessionConfiguration* cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        cfg.timeoutIntervalForRequest = 6.0;
+        cfg.timeoutIntervalForResource = 8.0;
+        CatUpdateRedirectBlocker* blocker = [[CatUpdateRedirectBlocker alloc] init];
+        NSURLSession* session = [NSURLSession sessionWithConfiguration:cfg delegate:blocker delegateQueue:nil];
+
+        NSURL* url = [NSURL URLWithString:[NSString stringWithUTF8String:cat::kReleasesLatestUrl]];
+        NSMutableURLRequest* req = [NSMutableURLRequest requestWithURL:url];
+        req.HTTPMethod = @"HEAD";
+        [req setValue:@"CatCursor-Updater/1.0" forHTTPHeaderField:@"User-Agent"];
+
+        MacApp* appPtr = this;
+        NSURLSessionDataTask* task = [session dataTaskWithRequest:req completionHandler:^(NSData* data, NSURLResponse* resp, NSError* err) {
+            (void)data; (void)resp;
+            NSString* locStr = blocker.capturedLocation;
+            [session finishTasksAndInvalidate];
+
+            std::string locUtf8 = (locStr && locStr.length > 0) ? std::string(locStr.UTF8String) : std::string();
+            std::string latestTag = (!err && !locUtf8.empty()) ? cat::extractTagFromReleaseUrl(locUtf8) : std::string();
+            std::string targetUrl = !locUtf8.empty() ? locUtf8 : std::string(cat::kReleasesLatestUrl);
+
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (!appPtr->closing) {
+                    [NSApp activateIgnoringOtherApps:YES];
+                    NSString* curVer = [NSString stringWithUTF8String:cat::kAppVersion] ?: @"1.1.5";
+                    NSAlert* alert = [[NSAlert alloc] init];
+                    if (!latestTag.empty()) {
+                        std::string dispTag = (latestTag[0] == 'v' || latestTag[0] == 'V') ? latestTag : ("v" + latestTag);
+                        NSString* nsLatest = [NSString stringWithUTF8String:dispTag.c_str()];
+                        int cmp = cat::compareSemVer(cat::kAppVersion, latestTag);
+                        if (cmp < 0) {
+                            alert.alertStyle = NSAlertStyleInformational;
+                            alert.messageText = en ? [NSString stringWithFormat:@"New Version %@ Available", nsLatest]
+                                                   : [NSString stringWithFormat:@"发现新版本 %@", nsLatest];
+                            alert.informativeText = en ? [NSString stringWithFormat:@"Current version: v%@. Open the GitHub release page to download?", curVer]
+                                                       : [NSString stringWithFormat:@"当前版本：v%@，是否打开 GitHub 发布页下载？", curVer];
+                            [alert addButtonWithTitle:en ? @"Open Release Page" : @"前往下载"];
+                            [alert addButtonWithTitle:en ? @"Later" : @"稍后"];
+                            if ([alert runModal] == NSAlertFirstButtonReturn) {
+                                NSURL* openUrl = [NSURL URLWithString:[NSString stringWithUTF8String:targetUrl.c_str()]];
+                                if (openUrl) [[NSWorkspace sharedWorkspace] openURL:openUrl];
+                            }
+                        } else {
+                            alert.alertStyle = NSAlertStyleInformational;
+                            alert.messageText = en ? @"You're Up to Date" : @"当前已是最新版本";
+                            alert.informativeText = en ? [NSString stringWithFormat:@"CatCursor v%@ is the latest release.", curVer]
+                                                       : [NSString stringWithFormat:@"猫猫光标 v%@ 已是最新版本。", curVer];
+                            [alert addButtonWithTitle:en ? @"OK" : @"好"];
+                            [alert runModal];
+                        }
+                    } else {
+                        alert.alertStyle = NSAlertStyleWarning;
+                        alert.messageText = en ? @"Could Not Reach GitHub" : @"暂时无法连接到 GitHub";
+                        alert.informativeText = en ? @"Please check your network or proxy settings, or open the Releases page manually."
+                                                   : @"请检查网络或代理设置，也可以直接打开项目发布页查看。";
+                        [alert addButtonWithTitle:en ? @"Open Releases Page" : @"打开项目发布页"];
+                        [alert addButtonWithTitle:en ? @"Close" : @"关闭"];
+                        if ([alert runModal] == NSAlertFirstButtonReturn) {
+                            NSURL* openUrl = [NSURL URLWithString:[NSString stringWithUTF8String:cat::kReleasesLatestUrl]];
+                            if (openUrl) [[NSWorkspace sharedWorkspace] openURL:openUrl];
+                        }
+                    }
+                }
+                appPtr->updateCheckRunning.store(false, std::memory_order_release);
+            });
+        }];
+        [task resume];
     }
 
     bool installInputHooks();
@@ -1294,6 +1592,7 @@ struct MacApp {
         resizeTugGrabbed = false;
         dragResizeKind = -1;
         hasOrigin = hasPrevPt = false;
+        dragSeenHwDown = dragFromHook = false;
         dragOriginIsFileArea = dragOriginIsResizeBorder = dragOriginIsText = textSelecting = suppressYarnThisDrag = false;
         textHoverActive = false;
         typingActive = false;
@@ -1306,6 +1605,7 @@ struct MacApp {
         yarnActive = false;
         yarnZState = 0;
         yarnWin.hide(true);
+        clearPawprints(false);
         wandBx = wandBy = wandBvx = wandBvy = wandSmVx = wandSmVy = 0.0;
         wandQx = wandQy = 0;
         wandInited = false;
@@ -1362,6 +1662,7 @@ struct MacApp {
         uninstallInputHooks();
         cursorMgr.shutdown();
         trayMenu.destroy();
+        clearPawprints(true);
         yarnWin.destroy();
         catWin.destroy();
     }
@@ -1883,11 +2184,13 @@ int runSelfTest() {
         tmpApp.coat = cat::CatCoat::Jianzhou;
         tmpApp.sizeVal = 116;
         tmpApp.fpsCap = 60;
-        tmpApp.cursorStyle = cat::CursorStyle::LaserDot;
+        tmpApp.cursorStyle = cat::CursorStyle::Dot;
         tmpApp.yarnMode = YarnMode::Disabled;
         tmpApp.hideFromCapture = true;
         tmpApp.langMode = LangMode::En;
         tmpApp.opacityPct = 70;
+        tmpApp.followSpeed = 180;
+        tmpApp.showPawprints = true;
         std::string tmpPref = "/tmp/catcursor_mac_selftest_prefs.txt";
         check(tmpApp.savePrefsToFile(tmpPref), "Preferences save to file");
         MacApp loaded;
@@ -1895,12 +2198,18 @@ int runSelfTest() {
               loaded.coat == cat::CatCoat::Jianzhou &&
               loaded.sizeVal == 116 &&
               loaded.fpsCap == 60 &&
-              loaded.cursorStyle == cat::CursorStyle::LaserDot &&
+              loaded.cursorStyle == cat::CursorStyle::Dot &&
               loaded.yarnMode == YarnMode::Disabled &&
               loaded.hideFromCapture == true &&
               loaded.langMode == LangMode::En &&
-              loaded.opacityPct == 70,
+              loaded.opacityPct == 70 &&
+              loaded.followSpeed == 180 &&
+              loaded.showPawprints == true,
               "Preferences reload round-trip");
+        check(cat::compareSemVer("1.1.4", "v1.1.5") == -1 &&
+              cat::compareSemVer("1.1.5", "v1.1.5") == 0 &&
+              cat::extractTagFromReleaseUrl("https://github.com/Nemo-TuTu/CatCursor-Native/releases/tag/v1.2.0") == "v1.2.0",
+              "SemVer update comparison & tag extraction");
         std::remove(tmpPref.c_str());
 
         // 8) End-to-end Yarn Ball drag pipeline verification (LeftDown -> move >3pt -> beginYarn -> render)
@@ -1922,6 +2231,16 @@ int runSelfTest() {
             check(yarnOk, "End-to-end blank-area drag launches & renders YarnBall window");
             dragApp.releaseBallFromInput(420.0, 415.0, t0 + 48.0);
             check(!dragApp.dragging && !dragApp.yarnHeld, "YarnBall releases cleanly on LeftUp");
+            // Also verify drag still launches YarnBall when hardware button query reads 0
+            // (e.g. 3rd-party left-handed mouse remappers / Trackpad 3-finger drag / stylus)!
+            dragApp.selfTestLeftDown = 0;
+            dragApp.onLeftButtonDown(400.0, 400.0, t0 + 80.0, true);
+            dragApp.pollPointer(425.0, 415.0, t0 + 96.0);
+            dragApp.renderFrame(t0 + 112.0);
+            check(dragApp.dragging && dragApp.yarnActive && dragApp.yarnHeld && !dragApp.dragSeenHwDown,
+                  "Hook-originated drag survives zeroed hardware button state (3-finger / remapped mouse)");
+            dragApp.releaseBallFromInput(425.0, 415.0, t0 + 128.0);
+            dragApp.selfTestLeftDown = -1;
             dragApp.shutdown();
         }
 
@@ -2168,17 +2487,29 @@ int main(int argc, const char* argv[]) {
                     app.armNextTimer(now);
                 }
             },
+            [&app](int spd, bool saveNow) {
+                app.followSpeed = cat::normalizeFollowSpeed(spd);
+                if (app.ctrl) app.ctrl->setFollowSpeed(app.followSpeed);
+                if (saveNow) {
+                    app.followSpeedDirty = false;
+                    app.savePrefs();
+                } else {
+                    app.followSpeedDirty = true;
+                }
+            },
             [&app](bool open) {
                 app.menuOpen = open;
                 app.cursorMgr.setMenuSuspended(open);
                 if (open && (app.hasOrigin || app.dragging || app.yarnActive)) {
                     app.hasOrigin = false;
+                    app.dragSeenHwDown = false;
+                    app.dragFromHook = false;
                     app.cancelYarnImmediately();
                 } else if (!open) {
-                    if (app.opacityDirty) {
-                        app.opacityDirty = false;
-                        app.savePrefs();
-                    }
+                    bool needSave = false;
+                    if (app.opacityDirty) { app.opacityDirty = false; needSave = true; }
+                    if (app.followSpeedDirty) { app.followSpeedDirty = false; needSave = true; }
+                    if (needSave) app.savePrefs();
                     if (!app.suspended) {
                         double now = catmac::nowMs();
                         CGPoint pt = catmac::currentMouseCgPoint();

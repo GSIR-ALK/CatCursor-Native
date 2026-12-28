@@ -426,6 +426,13 @@ public:
                 });
             }
             img = laserImg_;
+        } else if (style == cat::CursorStyle::Dot) {
+            if (!dotImg_) {
+                dotImg_ = rasterizeCursor(scale, [&](cat::Canvas2D& c, double sc) {
+                    cat::LaserCursor::drawDot(c, PAD_OFFSET * sc, PAD_OFFSET * sc, sc);
+                });
+            }
+            img = dotImg_;
         } else {
             if (style == cat::CursorStyle::CatnipWandStatic) {
                 qx = 0;
@@ -453,6 +460,7 @@ public:
 
     void cleanupCache() {
         if (laserImg_) { CGImageRelease(laserImg_); laserImg_ = nullptr; }
+        if (dotImg_)   { CGImageRelease(dotImg_);   dotImg_   = nullptr; }
         for (auto& h : wandBank_) {
             if (h) { CGImageRelease(h); h = nullptr; }
         }
@@ -508,6 +516,7 @@ private:
     double clickWatchUntilMs_ = 0.0;
 
     CGImageRef laserImg_ = nullptr;
+    CGImageRef dotImg_ = nullptr;
     std::array<CGImageRef, cat::LaserCursor::QX_CNT * cat::LaserCursor::QY_CNT> wandBank_{};
     std::array<std::array<CGImageRef, 5>, 2> resizeBank_{};
 };
