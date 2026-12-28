@@ -288,8 +288,9 @@ public:
 
     void init(bool excludeCapture) {
         bgControlOk_ = CgsBridge::get().enableBackgroundCursorControl();
-        colorSpace_ = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        if (!colorSpace_) colorSpace_ = CGColorSpaceCreateDeviceRGB();
+        NSScreen* scr = [NSScreen mainScreen];
+        CGColorSpaceRef screenCs = (scr && scr.colorSpace) ? scr.colorSpace.CGColorSpace : nullptr;
+        colorSpace_ = screenCs ? CGColorSpaceRetain(screenCs) : CGColorSpaceCreateDeviceRGB();
         excludeCapture_ = excludeCapture;
         overlay_.create(CGWindowLevelForKey(kCGCursorWindowLevelKey));
         overlay_.setExcludeFromCapture(excludeCapture);
@@ -308,6 +309,23 @@ public:
     void setExcludeFromCapture(bool exclude) {
         excludeCapture_ = exclude;
         overlay_.setExcludeFromCapture(exclude);
+    }
+
+    // Re-match cursor rasterization & overlay color space when moving onto a monitor with a different profile.
+    void syncDisplayColorSpace() {
+        overlay_.syncDisplayColorSpace();
+        NSScreen* scr = (overlay_.panel() && overlay_.panel().screen) ? overlay_.panel().screen : [NSScreen mainScreen];
+        CGColorSpaceRef target = (scr && scr.colorSpace && scr.colorSpace.CGColorSpace)
+                                     ? CGColorSpaceRetain(scr.colorSpace.CGColorSpace)
+                                     : CGColorSpaceCreateDeviceRGB();
+        if (!target) return;
+        if (colorSpace_ && CFEqual(colorSpace_, target)) {
+            CGColorSpaceRelease(target);
+            return;
+        }
+        if (colorSpace_) CGColorSpaceRelease(colorSpace_);
+        colorSpace_ = target;
+        cleanupCache();
     }
 
     void setMenuSuspended(bool suspended) {
