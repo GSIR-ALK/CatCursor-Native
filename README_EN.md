@@ -43,6 +43,7 @@ Windows and macOS share the exact same **pure C++20 software rendering pipeline 
    - **Cursor Style (submenu)**: `Catnip Wand (Flex)` (elastic green wand, default) / `Catnip Wand (Static)` (low-overhead wand) / `Red Laser Dot` / `Native Cursor` (keeps system cursor; automatically shows matching sticker resize arrows on window borders).
    - **Drag Yarn Ball (submenu)**: `Hide on File Drag` (default — hides the yarn ball during Explorer/Finder/desktop file drags while keeping the cursor visible and showing a cute front-paw push pose) / `Always Show` / `Off (Push Pose Only)` (no yarn ball on any drag, `Stretch` push animation only).
    - **Frame Rate Cap (submenu)**: `Auto (Adaptive)` (up to 120 Hz with CPU headroom) / `60 FPS` / `30 FPS`.
+   - **Shortcut (submenu, Windows only)**: `Alt+Q` (default) pauses/resumes the cat globally. Choose `Change Shortcut…` and press a new combo to record it (regular keys need Ctrl/Alt/Shift, F1–F24 can be used alone, `Esc` cancels, Win-key combos are not supported), or `Reset to Default` to go back to `Alt+Q`. If another app already owns the combo, the panel says so and keeps your previous shortcut; if `Alt+Q` is taken at startup the cat still runs and the submenu shows that the shortcut is inactive (it may be taken by another app), so you can change it anytime.
    - **Checkmark Toggles**:
      - **Auto-Pause in Fullscreen** (default on): Automatically hides the cat, restores the system cursor, and pauses high-rate polling (0% CPU) during fullscreen games or fullscreen video players (on macOS, fullscreen browsers/IDEs keep showing the cat normally).
      - **Playful Animations** (default on): Enables all zero-overhead easter-egg animations (loading spinner, triple-click/wake meow, pounce butt-wiggle, big stretch, head shake, paw grooming & tail chase, Copy note carry / Paste toss, taskbar/Dock edge perch, head-boop startle).
@@ -50,7 +51,7 @@ Windows and macOS share the exact same **pure C++20 software rendering pipeline 
      - **Hide from Screen Capture** (default off): Uses Windows `WDA_EXCLUDEFROMCAPTURE` / macOS `NSWindowSharingNone` so the cat, yarn ball, and menu stay visible to your eyes but invisible in screenshots, OBS recordings, and screen sharing.
      - **Launch at Startup / Login** (default off): Registers a per-user entry (`HKCU\...\CurrentVersion\Run\CatCursor` on Windows; `~/Library/LaunchAgents/com.catcursor.native.plist` on macOS) and cleans it up when toggled off.
    - **Language / 语言 (submenu)**: `Auto (System)` (Simplified Chinese on Chinese OS, English on all others) / `简体中文` / `English`.
-   - **Bottom Actions**: **Pause Cat / Resume Cat** and **Exit / Quit**.
+   - **Bottom Actions**: **Pause Cat / Resume Cat** (shows the current shortcut on Windows) and **Exit / Quit**.
 4. **Portable Persistence**: Settings are saved in `preferences.txt` beside the app, with an automatic OS-native fallback (`HKCU\Software\CatCursor` on Windows / `NSUserDefaults` on macOS) so preferences persist even from read-only folders.
 
 ---

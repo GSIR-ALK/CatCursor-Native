@@ -10,6 +10,7 @@
 #include <psapi.h>
 
 #include "canvas2d.h"
+#include "hotkey.h"
 #include "cat_pose.h"
 #include "cat_clips.h"
 #include "cat_rig.h"
@@ -27,6 +28,7 @@
 #include <fstream>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #pragma comment(lib, "user32.lib")
@@ -70,8 +72,12 @@ constexpr UINT IDM_LANG_AUTO         = 1045;
 constexpr UINT IDM_LANG_ZH           = 1046;
 constexpr UINT IDM_LANG_EN           = 1047;
 constexpr UINT IDM_OPACITY_RESET     = 1050;
+constexpr UINT IDM_HOTKEY_EDIT       = 1051;
+constexpr UINT IDM_HOTKEY_RESET      = 1052;
 constexpr UINT IDM_TOGGLE            = 1020;
 constexpr UINT IDM_EXIT              = 1021;
+
+constexpr int kPauseHotkeyId = 1;
 
 // Win10 2004+ / Win11 display affinity flag: completely invisible to screenshots & screen capture (no black box)
 constexpr DWORD kWdaNone               = 0x00000000u;
@@ -713,6 +719,9 @@ struct App {
     bool userPaused = false;
     bool autoPaused = false;
     bool suspended = false;
+    cat::HotkeySpec pauseHotkey = cat::kDefaultPauseHotkey;
+    bool pauseHotkeyActive = false;
+    bool hotkeyRegistered = false;
     bool closing = false;
     bool drawn = false;
     bool selfTest = false;
@@ -864,6 +873,18 @@ struct App {
         if (f >> op && (op >= 20 && op <= 100)) {
             opacityPct = op;
         }
+        long long pk = 0;
+        if (f >> pk) {
+            cat::HotkeySpec hk;
+            if (cat::parsePackedHotkey(pk, hk)) {
+                pauseHotkey = hk;
+            } else {
+                pauseHotkey = cat::kDefaultPauseHotkey;
+            }
+        } else {
+            // Old config without line 12: default Alt+Q
+            pauseHotkey = cat::kDefaultPauseHotkey;
+        }
         catAlpha = catAlphaTarget = 255.0 * (opacityPct / 100.0);
         return true;
     }
@@ -879,7 +900,8 @@ struct App {
           << (funAnimations ? 1 : 0) << "\n"
           << (fadeOnTextSelect ? 1 : 0) << "\n"
           << static_cast<int>(langMode) << "\n"
-          << opacityPct << "\n";
+          << opacityPct << "\n"
+          << cat::packHotkey(pauseHotkey) << "\n";
         f.flush();
         return f.good();
     }
@@ -917,6 +939,15 @@ struct App {
         if (readDword(L"FadeOnTextSelect", v) && v <= 1) { fadeOnTextSelect = (v != 0); anyLoaded = true; }
         if (readDword(L"Language", v) && v <= 2) { langMode = static_cast<LangMode>(v); anyLoaded = true; }
         if (readDword(L"OpacityPct", v) && v >= 20 && v <= 100) { opacityPct = static_cast<int>(v); anyLoaded = true; }
+        if (readDword(L"PauseHotkey", v)) {
+            cat::HotkeySpec hk;
+            if (cat::parsePackedHotkey(static_cast<long long>(v), hk)) {
+                pauseHotkey = hk;
+                anyLoaded = true;
+            } else {
+                pauseHotkey = cat::kDefaultPauseHotkey;
+            }
+        }
         catAlpha = catAlphaTarget = 255.0 * (opacityPct / 100.0);
         RegCloseKey(key);
         return anyLoaded;
@@ -948,6 +979,7 @@ struct App {
         writeDword(L"FadeOnTextSelect", fadeOnTextSelect ? 1u : 0u);
         writeDword(L"Language", static_cast<DWORD>(langMode));
         writeDword(L"OpacityPct", static_cast<DWORD>(opacityPct));
+        writeDword(L"PauseHotkey", static_cast<DWORD>(cat::packHotkey(pauseHotkey)));
         RegCloseKey(key);
         return ok;
     }
@@ -1108,6 +1140,82 @@ struct App {
         }
     }
 
+    bool registerHotkeySpec(const cat::HotkeySpec& hk) {
+        if (!msgHwnd || !cat::isValidHotkey(hk)) return false;
+        UINT mods = 0;
+        if (hk.mods & cat::kHotkeyModAlt)   mods |= MOD_ALT;
+        if (hk.mods & cat::kHotkeyModCtrl)  mods |= MOD_CONTROL;
+        if (hk.mods & cat::kHotkeyModShift) mods |= MOD_SHIFT;
+        if (!RegisterHotKey(msgHwnd, kPauseHotkeyId, mods | MOD_NOREPEAT, hk.vk)) {
+            return false;
+        }
+        hotkeyRegistered = true;
+        return true;
+    }
+
+    bool suspendPauseHotkey() {
+        if (hotkeyRegistered && msgHwnd) {
+            UnregisterHotKey(msgHwnd, kPauseHotkeyId);
+        }
+        hotkeyRegistered = false;
+        pauseHotkeyActive = false;
+        return true;
+    }
+
+    bool registerPauseHotkeyNow() {
+        suspendPauseHotkey();
+        bool ok = registerHotkeySpec(pauseHotkey);
+        pauseHotkeyActive = ok;
+        return ok;
+    }
+
+    void unregisterPauseHotkey() {
+        suspendPauseHotkey();
+    }
+
+    // Called by the recording panel after the old hotkey has been temporarily unregistered.
+    // Returns empty text on success (new key registered, persisted and active), or a localized error.
+    std::wstring tryAcceptPauseHotkey(const cat::HotkeySpec& hk) {
+        if (!msgHwnd || !cat::isValidHotkey(hk)) {
+            pauseHotkeyActive = false;
+            return useEnglish() ? cat::LiquidGlassMenu::kInvalidEn : cat::LiquidGlassMenu::kInvalidZh;
+        }
+        if (hotkeyRegistered && msgHwnd) {
+            UnregisterHotKey(msgHwnd, kPauseHotkeyId);
+            hotkeyRegistered = false;
+        }
+        pauseHotkeyActive = false;
+        if (!registerHotkeySpec(hk)) {
+            return useEnglish() ? L"That shortcut is taken by another app. Try another one."
+                                : L"已被其他程序占用，换一个";
+        }
+        pauseHotkey = hk;
+        pauseHotkeyActive = true;
+        savePrefs();
+        return L"";
+    }
+
+    void restorePauseHotkeyAfterCancel() {
+        if (closing) return;
+        registerPauseHotkeyNow();
+    }
+
+    bool resetPauseHotkeyToDefault() {
+        const cat::HotkeySpec def = cat::kDefaultPauseHotkey;
+        if (pauseHotkey == def && pauseHotkeyActive) return true;
+        cat::HotkeySpec old = pauseHotkey;
+        suspendPauseHotkey();
+        if (registerHotkeySpec(def)) {
+            pauseHotkey = def;
+            pauseHotkeyActive = true;
+            savePrefs();
+            return true;
+        }
+        pauseHotkeyActive = false;
+        if (registerHotkeySpec(old)) pauseHotkeyActive = true;
+        return false;
+    }
+
     static cat::LiquidGlassMenu::CmdIds makeTrayCmdIds() {
         return {
             IDM_COAT_BLACK, IDM_COAT_ORANGE, IDM_COAT_CALICO, IDM_COAT_JIANZHOU,
@@ -1118,6 +1226,7 @@ struct App {
             IDM_FPS_AUTO, IDM_FPS_60, IDM_FPS_30,
             IDM_LANG_AUTO, IDM_LANG_ZH, IDM_LANG_EN,
             IDM_AUTO_FS, IDM_FUN_ANIMS, IDM_TEXT_FADE, IDM_HIDE_CAPTURE, IDM_AUTOSTART,
+            IDM_HOTKEY_EDIT, IDM_HOTKEY_RESET,
             IDM_TOGGLE, IDM_EXIT
         };
     }
@@ -1139,6 +1248,8 @@ struct App {
         st.autoStart = isAutoStartEnabled();
         st.userPaused = userPaused;
         st.autoPaused = autoPaused;
+        st.pauseHotkey = cat::formatHotkey(pauseHotkey);
+        st.pauseHotkeyActive = pauseHotkeyActive;
         return st;
     }
 
@@ -1157,6 +1268,18 @@ struct App {
                 catAlpha = catAlphaTarget = 255.0;
                 savePrefs();
                 redrawNow = true;
+                break;
+            case IDM_HOTKEY_EDIT:
+                // The tray menu transitions into its inline recording panel itself.
+                break;
+            case IDM_HOTKEY_RESET:
+                if (!resetPauseHotkeyToDefault()) {
+                    std::wstring defName = cat::formatHotkey(cat::kDefaultPauseHotkey);
+                    std::wstring msg = useEnglish()
+                        ? defName + L" is taken by another app. Kept your current shortcut."
+                        : defName + L" 已被其他程序占用，已保留当前快捷键。";
+                    MessageBoxW(msgHwnd, msg.c_str(), L"CatCursor", MB_OK | MB_ICONWARNING);
+                }
                 break;
             case IDM_FPS_AUTO:    fpsCap = 0;    savePrefs(); break;
             case IDM_FPS_60:      fpsCap = 60;   savePrefs(); break;
@@ -1283,6 +1406,16 @@ struct App {
             menuWork = mi.rcWork;
         }
         double menuDpi = getMonitorDpiScale(mon);
+        cat::LiquidGlassMenu::HotkeyCallbacks hotkeyCb;
+        hotkeyCb.onBegin = [this]() {
+            suspendPauseHotkey();
+        };
+        hotkeyCb.onAccept = [this](const cat::HotkeySpec& hk) {
+            return tryAcceptPauseHotkey(hk);
+        };
+        hotkeyCb.onCancel = [this]() {
+            restorePauseHotkeyAfterCancel();
+        };
         trayMenu.open(
             hInst, pt, menuWork, menuDpi, makeTrayCmdIds(),
             [this]() { return getTrayMenuState(); },
@@ -1297,7 +1430,8 @@ struct App {
                     renderFrame(now);
                     armNextTimer(now);
                 }
-            });
+            },
+            std::move(hotkeyCb));
     }
 
     void updateSpriteSizes() {
@@ -2176,6 +2310,11 @@ LRESULT CALLBACK msgWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 else if (lp == WM_RBUTTONUP || lp == WM_CONTEXTMENU) g_app->showTrayMenu();
             }
             return 0;
+        case WM_HOTKEY:
+            if (g_app && static_cast<int>(wp) == kPauseHotkeyId) {
+                g_app->togglePause();
+            }
+            return 0;
         case WM_CLIPBOARDUPDATE:
             if (g_app && !g_app->suspended && !g_app->closing && g_app->funAnimations && g_app->ctrl) {
                 g_app->ctrl->onClipboardCopy(nowMs());
@@ -2453,17 +2592,20 @@ int runRenderMenu(const std::wstring& outDir) {
     st.textFade = true;
     st.hideCapture = false;
     st.autoStart = true;
+    st.pauseHotkey = cat::formatHotkey(cat::kDefaultPauseHotkey);
+    st.pauseHotkeyActive = true;
 
     std::vector<uint32_t> px;
     int w = 0, h = 0;
     bool ok = true;
-    if (!menu.renderPreview(st, App::makeTrayCmdIds(), 1.5, true, px, w, h) ||
+    const auto ids = App::makeTrayCmdIds();
+    if (!menu.renderPreview(st, ids, 1.5, true, px, w, h) ||
         !savePremulBgraAsPng(outDir + L"\\menu_dark_zh.png", px.data(), w, h, false)) {
         ok = false;
     }
     st.coat = 3; // Jianzhou on Light ZH preview
     st.sizeVal = 116;
-    if (!menu.renderPreview(st, App::makeTrayCmdIds(), 1.5, false, px, w, h) ||
+    if (!menu.renderPreview(st, ids, 1.5, false, px, w, h) ||
         !savePremulBgraAsPng(outDir + L"\\menu_light_zh.png", px.data(), w, h, false)) {
         ok = false;
     }
@@ -2471,14 +2613,47 @@ int runRenderMenu(const std::wstring& outDir) {
     st.sizeVal = 78;
     st.langMode = 2;
     st.isEnglish = true;
-    if (!menu.renderPreview(st, App::makeTrayCmdIds(), 1.5, true, px, w, h) ||
+    if (!menu.renderPreview(st, ids, 1.5, true, px, w, h) ||
         !savePremulBgraAsPng(outDir + L"\\menu_dark_en.png", px.data(), w, h, false)) {
         ok = false;
     }
     st.coat = 1; // Orange on Light EN preview
     st.sizeVal = 116;
-    if (!menu.renderPreview(st, App::makeTrayCmdIds(), 1.5, false, px, w, h) ||
+    if (!menu.renderPreview(st, ids, 1.5, false, px, w, h) ||
         !savePremulBgraAsPng(outDir + L"\\menu_light_en.png", px.data(), w, h, false)) {
+        ok = false;
+    }
+    // Shortcut submenu previews (subIdx 7) — active ZH dark, inactive EN light
+    st.coat = 2;
+    st.sizeVal = 78;
+    st.langMode = 1;
+    st.isEnglish = false;
+    st.pauseHotkeyActive = true;
+    if (!menu.renderPreview(st, ids, 1.5, true, px, w, h, 7) ||
+        !savePremulBgraAsPng(outDir + L"\\menu_shortcut_dark_zh.png", px.data(), w, h, false)) {
+        ok = false;
+    }
+    st.langMode = 2;
+    st.isEnglish = true;
+    st.pauseHotkeyActive = false;
+    if (!menu.renderPreview(st, ids, 1.5, false, px, w, h, 7) ||
+        !savePremulBgraAsPng(outDir + L"\\menu_shortcut_light_en.png", px.data(), w, h, false)) {
+        ok = false;
+    }
+    // Recording panel previews (normal + inline occupied error)
+    st.langMode = 1;
+    st.isEnglish = false;
+    st.pauseHotkeyActive = true;
+    if (!menu.renderPreview(st, ids, 1.5, true, px, w, h, 0, true, L"") ||
+        !savePremulBgraAsPng(outDir + L"\\record_shortcut_dark_zh.png", px.data(), w, h, false)) {
+        ok = false;
+    }
+    st.langMode = 2;
+    st.isEnglish = true;
+    st.pauseHotkeyActive = false;
+    if (!menu.renderPreview(st, ids, 1.5, false, px, w, h, 0, true,
+                            cat::LiquidGlassMenu::kTakenEn) ||
+        !savePremulBgraAsPng(outDir + L"\\record_shortcut_light_en.png", px.data(), w, h, false)) {
         ok = false;
     }
     return ok ? 0 : 1;
@@ -2730,6 +2905,7 @@ int runSelfTest(HINSTANCE hInst) {
         wApp->fadeOnTextSelect = false;
         wApp->langMode = LangMode::En;
         wApp->opacityPct = 70;
+        wApp->pauseHotkey = cat::HotkeySpec{cat::kHotkeyModCtrl | cat::kHotkeyModAlt, VK_F8};
 
         std::wstring tmpPref = getExeDir() + L"\\build\\selftest_prefs.txt";
         CreateDirectoryW((getExeDir() + L"\\build").c_str(), nullptr);
@@ -2740,8 +2916,33 @@ int runSelfTest(HINSTANCE hInst) {
             rFile->cursorStyle != wApp->cursorStyle || rFile->autoPauseFullscreen != wApp->autoPauseFullscreen ||
             rFile->yarnMode != wApp->yarnMode || rFile->hideFromCapture != wApp->hideFromCapture ||
             rFile->fadeOnTextSelect != wApp->fadeOnTextSelect || rFile->langMode != wApp->langMode ||
-            rFile->opacityPct != wApp->opacityPct) {
+            rFile->opacityPct != wApp->opacityPct || rFile->pauseHotkey != wApp->pauseHotkey) {
             prefsOk = false;
+        }
+        DeleteFileW(tmpPref.c_str());
+
+        // Old 11-line config without line 12 -> default Alt+Q; invalid/out-of-range line 12 -> default
+        {
+            std::ofstream oldF(tmpPref, std::ios::trunc);
+            oldF << "jianzhou\n116\n60\n2\n0\n1\n1\n0\n0\n2\n70\n";
+            oldF.flush();
+        }
+        auto rOld = std::make_unique<App>();
+        if (!rOld->loadPrefsFromFile(tmpPref) ||
+            rOld->pauseHotkey != cat::kDefaultPauseHotkey ||
+            rOld->coat != cat::CatCoat::Jianzhou || rOld->opacityPct != 70) {
+            prefsOk = false;
+        }
+        const char* invalidLines[] = {"65563\n", "999999999\n", "65\n", "-1\n", "524289\n"};
+        for (const char* bad : invalidLines) {
+            std::ofstream badF(tmpPref, std::ios::trunc);
+            badF << "calico\n78\n0\n0\n1\n1\n0\n1\n1\n0\n100\n" << bad;
+            badF.flush();
+            auto rBad = std::make_unique<App>();
+            if (!rBad->loadPrefsFromFile(tmpPref) ||
+                rBad->pauseHotkey != cat::kDefaultPauseHotkey) {
+                prefsOk = false;
+            }
         }
         DeleteFileW(tmpPref.c_str());
 
@@ -2752,14 +2953,172 @@ int runSelfTest(HINSTANCE hInst) {
             rReg->cursorStyle != wApp->cursorStyle || rReg->autoPauseFullscreen != wApp->autoPauseFullscreen ||
             rReg->yarnMode != wApp->yarnMode || rReg->hideFromCapture != wApp->hideFromCapture ||
             rReg->fadeOnTextSelect != wApp->fadeOnTextSelect || rReg->langMode != wApp->langMode ||
-            rReg->opacityPct != wApp->opacityPct) {
+            rReg->opacityPct != wApp->opacityPct || rReg->pauseHotkey != wApp->pauseHotkey) {
             prefsOk = false;
+        }
+        // Registry missing PauseHotkey -> default; invalid PauseHotkey value -> default
+        {
+            HKEY key = nullptr;
+            if (RegOpenKeyExW(HKEY_CURRENT_USER, kTestReg, 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
+                RegDeleteValueW(key, L"PauseHotkey");
+                RegCloseKey(key);
+            } else {
+                prefsOk = false;
+            }
+            auto rNoHk = std::make_unique<App>();
+            if (!rNoHk->loadPrefsFromRegistry(kTestReg) ||
+                rNoHk->pauseHotkey != cat::kDefaultPauseHotkey) {
+                prefsOk = false;
+            }
+            if (RegOpenKeyExW(HKEY_CURRENT_USER, kTestReg, 0, KEY_SET_VALUE, &key) == ERROR_SUCCESS) {
+                DWORD bad = 0; // invalid packed value (no mods, vk 0)
+                RegSetValueExW(key, L"PauseHotkey", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&bad), sizeof(bad));
+                RegCloseKey(key);
+            } else {
+                prefsOk = false;
+            }
+            auto rBadHk = std::make_unique<App>();
+            if (!rBadHk->loadPrefsFromRegistry(kTestReg) ||
+                rBadHk->pauseHotkey != cat::kDefaultPauseHotkey) {
+                prefsOk = false;
+            }
         }
         RegDeleteKeyW(HKEY_CURRENT_USER, kTestReg);
         // Verify language resolution rules: En -> true, Zh -> false, Auto -> !isSystemChinese()
         rReg->langMode = LangMode::En;   if (!rReg->useEnglish()) prefsOk = false;
         rReg->langMode = LangMode::Zh;   if (rReg->useEnglish())  prefsOk = false;
         rReg->langMode = LangMode::Auto; if (rReg->useEnglish() != !isSystemChinese()) prefsOk = false;
+    }
+
+    // Verify hotkey pure logic: default, packing, display text, validation rules
+    bool hotkeyCoreOk = true;
+    {
+        const cat::HotkeySpec def = cat::kDefaultPauseHotkey;
+        if (def.mods != cat::kHotkeyModAlt || def.vk != 'Q') hotkeyCoreOk = false;
+        if (cat::packHotkey(def) != 0x00010051u || cat::packHotkey(def) != 65617u) hotkeyCoreOk = false;
+        if (cat::unpackHotkey(cat::packHotkey(def)) != def) hotkeyCoreOk = false;
+        if (cat::formatHotkey(def) != L"Alt+Q") hotkeyCoreOk = false;
+        if (cat::formatHotkey({cat::kHotkeyModCtrl | cat::kHotkeyModAlt, VK_F8}) != L"Ctrl+Alt+F8") hotkeyCoreOk = false;
+        if (cat::formatHotkey({cat::kHotkeyModShift | cat::kHotkeyModAlt | cat::kHotkeyModCtrl, VK_F12}) !=
+            L"Ctrl+Alt+Shift+F12") {
+            hotkeyCoreOk = false;
+        }
+        if (!cat::isValidHotkey({cat::kHotkeyModAlt, 'Q'})) hotkeyCoreOk = false;
+        if (!cat::isValidHotkey({cat::kHotkeyModCtrl, 'A'})) hotkeyCoreOk = false;
+        if (!cat::isValidHotkey({cat::kHotkeyModShift, VK_SPACE})) hotkeyCoreOk = false;
+        if (cat::isValidHotkey({0, 'A'})) hotkeyCoreOk = false;       // regular key needs modifier
+        if (cat::isValidHotkey({0, VK_SPACE})) hotkeyCoreOk = false;
+        if (!cat::isValidHotkey({0, VK_F1})) hotkeyCoreOk = false;   // F1-F24 alone allowed
+        if (!cat::isValidHotkey({0, VK_F24})) hotkeyCoreOk = false;
+        if (!cat::isValidHotkey({cat::kHotkeyModAlt, VK_F8})) hotkeyCoreOk = false;
+        if (cat::isValidHotkey({0, VK_ESCAPE})) hotkeyCoreOk = false;
+        if (cat::isValidHotkey({cat::kHotkeyModAlt, VK_ESCAPE})) hotkeyCoreOk = false;
+        if (cat::isValidHotkey({cat::kHotkeyModAlt, VK_SHIFT})) hotkeyCoreOk = false;   // modifier not a hotkey
+        if (cat::isValidHotkey({0, VK_CONTROL})) hotkeyCoreOk = false;
+        if (cat::isValidHotkey({cat::kHotkeyModAlt, VK_MENU})) hotkeyCoreOk = false;
+        if (cat::isValidHotkey({8u, 'A'})) hotkeyCoreOk = false;        // Win bit rejected
+        if (cat::isValidHotkey({8u | cat::kHotkeyModAlt, 'A'})) hotkeyCoreOk = false;
+        if (cat::isValidHotkey({cat::kHotkeyModAlt, VK_LWIN})) hotkeyCoreOk = false;
+        if (cat::isValidHotkey({0, 0})) hotkeyCoreOk = false;
+        if (cat::isValidHotkey({cat::kHotkeyModAlt, 0xFFFFu})) hotkeyCoreOk = false;
+        if (!cat::isModifierVk(VK_CONTROL) || !cat::isModifierVk(VK_MENU) ||
+            !cat::isModifierVk(VK_SHIFT) || !cat::isModifierVk(VK_LWIN) || !cat::isModifierVk(VK_RWIN)) {
+            hotkeyCoreOk = false;
+        }
+        if (cat::isModifierVk('Q') || cat::isModifierVk(VK_F8)) hotkeyCoreOk = false;
+        cat::HotkeySpec parsed{};
+        if (!cat::parsePackedHotkey(0x00010051, parsed) || parsed != def) hotkeyCoreOk = false;
+        cat::HotkeySpec f8spec{cat::kHotkeyModCtrl | cat::kHotkeyModAlt, VK_F8};
+        if (!cat::parsePackedHotkey(cat::packHotkey(f8spec), parsed) || parsed != f8spec) hotkeyCoreOk = false;
+        if (cat::parsePackedHotkey(-1, parsed)) hotkeyCoreOk = false;
+        if (cat::parsePackedHotkey(0x80000LL, parsed)) hotkeyCoreOk = false;
+        if (cat::parsePackedHotkey(0x0001001BLL, parsed)) hotkeyCoreOk = false; // Alt+Esc
+        if (cat::parsePackedHotkey(0x00000041LL, parsed)) hotkeyCoreOk = false; // plain A
+    }
+
+    // Verify RegisterHotKey success/occupied/unregister paths + recording accept/cancel/rollback using
+    // uncommon temporary combos (never touches the user's real Alt+Q).
+    bool hotkeyRegOk = true;
+    {
+        const cat::HotkeySpec hkOld{cat::kHotkeyModAlt | cat::kHotkeyModCtrl | cat::kHotkeyModShift, VK_F12};
+        const cat::HotkeySpec hkBlocked{cat::kHotkeyModAlt | cat::kHotkeyModCtrl | cat::kHotkeyModShift, VK_F11};
+        const cat::HotkeySpec hkNew{cat::kHotkeyModAlt | cat::kHotkeyModCtrl | cat::kHotkeyModShift, VK_F10};
+        WNDCLASSW hc{};
+        hc.lpfnWndProc = DefWindowProcW;
+        hc.hInstance = hInst;
+        hc.lpszClassName = L"CatCursorHotkeyTestWnd";
+        RegisterClassW(&hc);
+        HWND h1 = CreateWindowExW(WS_EX_TOOLWINDOW, hc.lpszClassName, L"", WS_POPUP,
+                                  0, 0, 1, 1, nullptr, nullptr, hInst, nullptr);
+        HWND h2 = CreateWindowExW(WS_EX_TOOLWINDOW, hc.lpszClassName, L"", WS_POPUP,
+                                  0, 0, 1, 1, nullptr, nullptr, hInst, nullptr);
+        if (!h1 || !h2) hotkeyRegOk = false;
+        auto hotApp = std::make_unique<App>();
+        auto hotApp2 = std::make_unique<App>();
+        hotApp->selfTest = true;
+        hotApp2->selfTest = true;
+        hotApp->msgHwnd = h1;
+        hotApp2->msgHwnd = h2;
+        hotApp->pauseHotkey = hkOld;
+        hotApp2->pauseHotkey = hkOld;
+
+        if (h1 && (!hotApp->registerPauseHotkeyNow() || !hotApp->pauseHotkeyActive || !hotApp->hotkeyRegistered)) {
+            hotkeyRegOk = false;
+        }
+        // Second window tries the same combo -> occupied failure path, stays inactive
+        if (h2 && (hotApp2->registerPauseHotkeyNow() || hotApp2->pauseHotkeyActive || hotApp2->hotkeyRegistered)) {
+            hotkeyRegOk = false;
+        }
+        // Unregister releases the combo so the second window can register it
+        hotApp->unregisterPauseHotkey();
+        if (hotApp->pauseHotkeyActive || hotApp->hotkeyRegistered) hotkeyRegOk = false;
+        if (h2 && (!hotApp2->registerPauseHotkeyNow() || !hotApp2->pauseHotkeyActive || !hotApp2->hotkeyRegistered)) {
+            hotkeyRegOk = false;
+        }
+        hotApp2->unregisterPauseHotkey();
+        hotApp2->msgHwnd = h2;
+        if (h1 && h2) {
+            // Recording lifecycle: suspend old -> occupied new keeps old setting & stays inactive -> cancel restores old
+            hotApp2->pauseHotkey = hkBlocked;
+            if (!hotApp->registerPauseHotkeyNow() || !hotApp->pauseHotkeyActive) hotkeyRegOk = false;
+            if (!hotApp2->registerPauseHotkeyNow()) hotkeyRegOk = false;
+            hotApp->suspendPauseHotkey();
+            if (hotApp->hotkeyRegistered || hotApp->pauseHotkeyActive) hotkeyRegOk = false;
+            std::wstring err = hotApp->tryAcceptPauseHotkey(hkBlocked);
+            if (err.empty() || hotApp->pauseHotkey != hkOld || hotApp->pauseHotkeyActive || hotApp->hotkeyRegistered) {
+                hotkeyRegOk = false;
+            }
+            hotApp->restorePauseHotkeyAfterCancel();
+            if (!hotApp->pauseHotkeyActive || !hotApp->hotkeyRegistered || hotApp->pauseHotkey != hkOld) {
+                hotkeyRegOk = false;
+            }
+            // Successful accept switches to the new key
+            hotApp->suspendPauseHotkey();
+            std::wstring err2 = hotApp->tryAcceptPauseHotkey(hkNew);
+            if (!err2.empty() || hotApp->pauseHotkey != hkNew ||
+                !hotApp->pauseHotkeyActive || !hotApp->hotkeyRegistered) {
+                hotkeyRegOk = false;
+            }
+        }
+        hotApp->unregisterPauseHotkey();
+        hotApp2->unregisterPauseHotkey();
+        hotApp->msgHwnd = nullptr;
+        hotApp2->msgHwnd = nullptr;
+        if (h1) DestroyWindow(h1);
+        if (h2) DestroyWindow(h2);
+        // After cleanup, the temporary combo must be registerable again (no leaked global hotkey)
+        HWND h3 = CreateWindowExW(WS_EX_TOOLWINDOW, hc.lpszClassName, L"", WS_POPUP,
+                                  0, 0, 1, 1, nullptr, nullptr, hInst, nullptr);
+        if (h3) {
+            if (!RegisterHotKey(h3, 0x7FF1, MOD_ALT | MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_F12)) {
+                hotkeyRegOk = false;
+            } else {
+                UnregisterHotKey(h3, 0x7FF1);
+            }
+            DestroyWindow(h3);
+        } else {
+            hotkeyRegOk = false;
+        }
     }
 
     // Verify responsive dizzy triggers (both CW & CCW circle swirls with matching spin direction & tail trail,
@@ -3134,6 +3493,7 @@ int runSelfTest(HINSTANCE hInst) {
     // Verify TranslucentTB-style cascading Fluent MenuFlyout renders cleanly in dark & light themes,
     // opens cascading submenus, dispatches real clicks, and leaks 0 GDI/USER handles.
     bool trayMenuOk = true;
+    bool hotkeyMenuOk = true;
     long menuGdiDelta = 0, menuUsrDelta = 0;
     {
         cat::LiquidGlassMenu tm;
@@ -3149,6 +3509,49 @@ int runSelfTest(HINSTANCE hInst) {
         st.langMode = 2; st.isEnglish = true;
         if (!tm.renderPreview(st, App::makeTrayCmdIds(), app.dpiScale, false, pxLight, lw, lh) || lw < 280 || lh < 300) {
             trayMenuOk = false;
+        }
+        // New Shortcut submenu & recording panel previews, plus dynamic width checks
+        {
+            cat::LiquidGlassMenu::State pst = st;
+            pst.langMode = 1; pst.isEnglish = false;
+            pst.pauseHotkey = cat::formatHotkey(cat::kDefaultPauseHotkey);
+            pst.pauseHotkeyActive = true;
+            int pvW = 0, pvH = 0;
+            if (!tm.renderPreview(pst, App::makeTrayCmdIds(), app.dpiScale, true, pxDark, pvW, pvH, 7) ||
+                pvW < 280 || pvH < 300) {
+                hotkeyMenuOk = false;
+            }
+            double baseMainW = tm.mainCardWidthDip();
+            pst.pauseHotkey = L"Ctrl+Alt+Shift+PageDown";
+            if (!tm.renderPreview(pst, App::makeTrayCmdIds(), app.dpiScale, true, pxDark, pvW, pvH, 7) ||
+                tm.mainCardWidthDip() <= baseMainW + 1.0) {
+                hotkeyMenuOk = false;
+            }
+            // Inactive English status line is longer -> submenu widens to fit
+            pst.isEnglish = true;
+            pst.pauseHotkey = cat::formatHotkey(cat::kDefaultPauseHotkey);
+            pst.pauseHotkeyActive = true;
+            if (!tm.renderPreview(pst, App::makeTrayCmdIds(), app.dpiScale, false, pxLight, pvW, pvH, 7)) {
+                hotkeyMenuOk = false;
+            }
+            double activeSubW = tm.subCardWidthDip();
+            pst.pauseHotkeyActive = false;
+            if (!tm.renderPreview(pst, App::makeTrayCmdIds(), app.dpiScale, false, pxLight, pvW, pvH, 7) ||
+                tm.subCardWidthDip() <= activeSubW + 1.0) {
+                hotkeyMenuOk = false;
+            }
+            // Recording panel previews (plain + inline occupied error)
+            pst.isEnglish = false;
+            if (!tm.renderPreview(pst, App::makeTrayCmdIds(), app.dpiScale, true, pxDark, pvW, pvH,
+                                  0, true, L"") || pvW < 200 || pvH < 150) {
+                hotkeyMenuOk = false;
+            }
+            pst.isEnglish = true;
+            if (!tm.renderPreview(pst, App::makeTrayCmdIds(), app.dpiScale, false, pxLight, pvW, pvH,
+                                  0, true, L"That shortcut is taken by another app. Try another one.") ||
+                pvW < 200 || pvH < 150) {
+                hotkeyMenuOk = false;
+            }
         }
         // Verify real Win32 cascading submenu open + click dispatch + main checkmark toggle + zero leaks!
         UINT clickedCmd = 0;
@@ -3210,6 +3613,137 @@ int runSelfTest(HINSTANCE hInst) {
             if (sliderPct < 58 || sliderPct > 62 || !sliderSaved || !tm.isOpen()) trayMenuOk = false;
             tm.close();
         }
+        // 5) Shortcut submenu: read-only status row ignores clicks; Reset dispatches its command.
+        {
+            cat::LiquidGlassMenu::State hst = app.getTrayMenuState();
+            hst.langMode = 1; hst.isEnglish = false;
+            hst.pauseHotkey = L"Alt+Q";
+            hst.pauseHotkeyActive = true;
+            int hkActionCount = 0;
+            UINT hkLastAction = 0;
+            int hkBeginCount = 0, hkCancelCount = 0, hkAcceptCount = 0;
+            bool hkOccupied = false;
+            cat::HotkeySpec hkAccepted{};
+            cat::LiquidGlassMenu::HotkeyCallbacks hcb;
+            hcb.onBegin = [&]() { ++hkBeginCount; };
+            hcb.onAccept = [&](const cat::HotkeySpec& hk) -> std::wstring {
+                ++hkAcceptCount;
+                hkAccepted = hk;
+                if (hkOccupied) return L"已被其他程序占用，换一个";
+                return L"";
+            };
+            hcb.onCancel = [&]() { ++hkCancelCount; };
+            if (!tm.open(hInst, center, app.workRect, app.dpiScale, App::makeTrayCmdIds(),
+                         [&]() { return hst; },
+                         [&](UINT cid, bool) { ++hkActionCount; hkLastAction = cid; },
+                         false, false, nullptr, hcb)) {
+                hotkeyMenuOk = false;
+            } else {
+                int rowX = 0, rowY = 0;
+                if (!tm.getMainSubmenuCenter(7, rowX, rowY)) hotkeyMenuOk = false;
+                SendMessageW(tm.hwnd(), WM_MOUSEMOVE, 0, MAKELPARAM(rowX, rowY));
+                if (!tm.isSubOpen() || !tm.subHwnd()) hotkeyMenuOk = false;
+                int stX = 0, stY = 0;
+                if (!tm.getSubStatusCenter(stX, stY)) hotkeyMenuOk = false;
+                SendMessageW(tm.subHwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(stX, stY));
+                SendMessageW(tm.subHwnd(), WM_LBUTTONUP, 0, MAKELPARAM(stX, stY));
+                if (!tm.isOpen() || !tm.isSubOpen() || hkActionCount != 0) hotkeyMenuOk = false;
+                int rsX = 0, rsY = 0;
+                if (!tm.getSubItemCenterByCmd(IDM_HOTKEY_RESET, rsX, rsY)) hotkeyMenuOk = false;
+                SendMessageW(tm.subHwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(rsX, rsY));
+                SendMessageW(tm.subHwnd(), WM_LBUTTONUP, 0, MAKELPARAM(rsX, rsY));
+                if (hkActionCount != 1 || hkLastAction != IDM_HOTKEY_RESET || tm.isOpen() || tm.isSubOpen()) {
+                    hotkeyMenuOk = false;
+                }
+            }
+            // 6) Recording panel: invalid key / modifier wait / Win invalid / Esc cancel
+            if (!tm.open(hInst, center, app.workRect, app.dpiScale, App::makeTrayCmdIds(),
+                         [&]() { return hst; },
+                         [&](UINT cid, bool) { ++hkActionCount; hkLastAction = cid; },
+                         false, false, nullptr, hcb)) {
+                hotkeyMenuOk = false;
+            } else {
+                int rowX = 0, rowY = 0, edX = 0, edY = 0;
+                if (!tm.getMainSubmenuCenter(7, rowX, rowY)) hotkeyMenuOk = false;
+                SendMessageW(tm.hwnd(), WM_MOUSEMOVE, 0, MAKELPARAM(rowX, rowY));
+                if (!tm.isSubOpen() || !tm.getSubItemCenterByCmd(IDM_HOTKEY_EDIT, edX, edY)) {
+                    hotkeyMenuOk = false;
+                }
+                SendMessageW(tm.subHwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(edX, edY));
+                SendMessageW(tm.subHwnd(), WM_LBUTTONUP, 0, MAKELPARAM(edX, edY));
+                if (!tm.isRecordingHotkey() || hkBeginCount != 1 || tm.isSubOpen() || !tm.isOpen() ||
+                    hkActionCount != 1) {
+                    hotkeyMenuOk = false;
+                }
+                tm.handleRecordingKey('A', 0, false);
+                if (!tm.isRecordingHotkey() || hkAcceptCount != 0 ||
+                    tm.recordingError() != cat::LiquidGlassMenu::kInvalidZh) {
+                    hotkeyMenuOk = false;
+                }
+                std::wstring prevErr = tm.recordingError();
+                tm.handleRecordingKey(VK_CONTROL, 0, false);
+                if (!tm.isRecordingHotkey() || hkAcceptCount != 0 || tm.recordingError() != prevErr) {
+                    hotkeyMenuOk = false;
+                }
+                tm.handleRecordingKey('A', cat::kHotkeyModAlt, true);
+                if (!tm.isRecordingHotkey() || hkAcceptCount != 0 ||
+                    tm.recordingError() != cat::LiquidGlassMenu::kInvalidZh) {
+                    hotkeyMenuOk = false;
+                }
+                SendMessageW(tm.hwnd(), WM_KEYDOWN, VK_ESCAPE, 0);
+                if (tm.isRecordingHotkey() || tm.isOpen() || hkCancelCount != 1 || hkAcceptCount != 0) {
+                    hotkeyMenuOk = false;
+                }
+            }
+            // 7) Recording panel: valid combo accepted -> closes without cancel callback
+            if (!tm.open(hInst, center, app.workRect, app.dpiScale, App::makeTrayCmdIds(),
+                         [&]() { return hst; },
+                         [&](UINT cid, bool) { ++hkActionCount; hkLastAction = cid; },
+                         false, false, nullptr, hcb)) {
+                hotkeyMenuOk = false;
+            } else {
+                int rowX = 0, rowY = 0, edX = 0, edY = 0;
+                if (!tm.getMainSubmenuCenter(7, rowX, rowY)) hotkeyMenuOk = false;
+                SendMessageW(tm.hwnd(), WM_MOUSEMOVE, 0, MAKELPARAM(rowX, rowY));
+                if (!tm.getSubItemCenterByCmd(IDM_HOTKEY_EDIT, edX, edY)) hotkeyMenuOk = false;
+                SendMessageW(tm.subHwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(edX, edY));
+                SendMessageW(tm.subHwnd(), WM_LBUTTONUP, 0, MAKELPARAM(edX, edY));
+                if (!tm.isRecordingHotkey() || hkBeginCount != 2) hotkeyMenuOk = false;
+                hkOccupied = false;
+                tm.handleRecordingKey(VK_F8, cat::kHotkeyModCtrl | cat::kHotkeyModAlt, false);
+                if (hkAcceptCount != 1 || hkAccepted.vk != VK_F8 ||
+                    hkAccepted.mods != (cat::kHotkeyModCtrl | cat::kHotkeyModAlt) ||
+                    tm.isRecordingHotkey() || tm.isOpen() || hkCancelCount != 1) {
+                    hotkeyMenuOk = false;
+                }
+            }
+            // 8) Recording panel: occupied error keeps panel open; focus loss cancels
+            if (!tm.open(hInst, center, app.workRect, app.dpiScale, App::makeTrayCmdIds(),
+                         [&]() { return hst; },
+                         [&](UINT cid, bool) { ++hkActionCount; hkLastAction = cid; },
+                         false, false, nullptr, hcb)) {
+                hotkeyMenuOk = false;
+            } else {
+                int rowX = 0, rowY = 0, edX = 0, edY = 0;
+                if (!tm.getMainSubmenuCenter(7, rowX, rowY)) hotkeyMenuOk = false;
+                SendMessageW(tm.hwnd(), WM_MOUSEMOVE, 0, MAKELPARAM(rowX, rowY));
+                if (!tm.getSubItemCenterByCmd(IDM_HOTKEY_EDIT, edX, edY)) hotkeyMenuOk = false;
+                SendMessageW(tm.subHwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(edX, edY));
+                SendMessageW(tm.subHwnd(), WM_LBUTTONUP, 0, MAKELPARAM(edX, edY));
+                if (!tm.isRecordingHotkey() || hkBeginCount != 3) hotkeyMenuOk = false;
+                hkOccupied = true;
+                tm.handleRecordingKey(VK_F8, 0, false);
+                if (!tm.isRecordingHotkey() || !tm.isOpen() || hkAcceptCount != 2 ||
+                    tm.recordingError() != L"已被其他程序占用，换一个") {
+                    hotkeyMenuOk = false;
+                }
+                SendMessageW(tm.hwnd(), WM_ACTIVATE, WA_INACTIVE, 0);
+                if (tm.isRecordingHotkey() || tm.isOpen() || hkCancelCount != 2) {
+                    hotkeyMenuOk = false;
+                }
+            }
+        }
+        tm.close();
         if (tm.isOpen() || tm.isSubOpen()) trayMenuOk = false;
         DWORD gdiM1 = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);
         DWORD usrM1 = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
@@ -3242,6 +3776,9 @@ int runSelfTest(HINSTANCE hInst) {
         << " display_change_ok=" << (displayChangeOk ? "true" : "false")
         << " text_fade_ok=" << (textFadeOk ? "true" : "false")
         << " tray_menu_ok=" << (trayMenuOk ? "true" : "false")
+        << " hotkey_core_ok=" << (hotkeyCoreOk ? "true" : "false")
+        << " hotkey_reg_ok=" << (hotkeyRegOk ? "true" : "false")
+        << " hotkey_menu_ok=" << (hotkeyMenuOk ? "true" : "false")
         << " menu_gdi_delta=" << menuGdiDelta
         << " menu_user_delta=" << menuUsrDelta
         << " gdi_delta=" << static_cast<long>(gdiAfter - gdiBefore)
@@ -3252,7 +3789,8 @@ int runSelfTest(HINSTANCE hInst) {
 
     if (!app.drawn || visible < 100 || !clickThrough || sleepTier != 2 || !fsTestOk ||
         !noTeleportOk || !remapOk || !yarnModeOk || !yarnZOk || !captureHideOk || !prefsOk ||
-        !dizzyOk || !funAnimsOk || !displayChangeOk || !textFadeOk || !trayMenuOk) return 3;
+        !dizzyOk || !funAnimsOk || !displayChangeOk || !textFadeOk || !trayMenuOk ||
+        !hotkeyCoreOk || !hotkeyRegOk || !hotkeyMenuOk) return 3;
     return 0;
 }
 
@@ -3496,6 +4034,9 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
         app.armNextTimer(tNow);
     }
 
+    // Register global pause hotkey (failure is non-fatal; menu shows inactive state and allows editing).
+    app.registerPauseHotkeyNow();
+
     // Shed one-time initialization pages
     SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
 
@@ -3535,6 +4076,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int) {
     // Clean teardown & restore cursor
     app.closing = true;
     app.trayMenu.close();
+    app.unregisterPauseHotkey();
     if (app.clipListening) { RemoveClipboardFormatListener(app.msgHwnd); app.clipListening = false; }
     KillTimer(app.msgHwnd, IDT_FULLSCREEN_CHECK);
     if (app.waitTimer) { CancelWaitableTimer(app.waitTimer); CloseHandle(app.waitTimer); }
