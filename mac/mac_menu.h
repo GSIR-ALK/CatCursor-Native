@@ -38,6 +38,7 @@ enum TrayCmd : NSInteger {
     CMD_YARN_HIDE_FILE    = 1041,
     CMD_YARN_OFF          = 1042,
     CMD_PAWPRINTS         = 1043,
+    CMD_PAW_PADS          = 1044,
     CMD_LANG_AUTO         = 1045,
     CMD_LANG_ZH           = 1046,
     CMD_LANG_EN           = 1047,
@@ -61,6 +62,7 @@ struct TrayMenuState {
     bool isEnglish = false;
     bool autoPauseFs = true;
     bool funAnims = true;
+    bool showPawPads = true;
     bool showPawprints = false;
     bool textFade = true;
     bool hideCapture = false;
@@ -256,7 +258,7 @@ static NSMenuItem* makeSubmenu(NSString* title, NSArray<NSMenuItem*>* children) 
         ])];
     }
 
-    NSString* verStr = [NSString stringWithUTF8String:cat::kAppVersion] ?: @"1.1.5";
+    NSString* verStr = [NSString stringWithUTF8String:cat::kAppVersion] ?: @CATCURSOR_VERSION_STR;
     NSString* updTitle = en ? [NSString stringWithFormat:@"Check for Updates (v%@)", verStr]
                             : [NSString stringWithFormat:@"检查更新 (v%@)", verStr];
 
@@ -268,6 +270,7 @@ static NSMenuItem* makeSubmenu(NSString* title, NSArray<NSMenuItem*>* children) 
         [NSMenuItem separatorItem],
         makeItem(en ? @"Auto-Pause in Fullscreen" : @"全屏/游戏自动静默",     catmac::CMD_AUTO_FS,      self, st.autoPauseFs),
         makeItem(en ? @"Playful Animations"       : @"趣味互动彩蛋",          catmac::CMD_FUN_ANIMS,    self, st.funAnims),
+        makeItem(en ? @"Pink Paw Pads"            : @"小粉肉垫",              catmac::CMD_PAW_PADS,     self, st.showPawPads),
         makeItem(en ? @"Walking Pawprints"        : @"走路脚印",              catmac::CMD_PAWPRINTS,    self, st.showPawprints),
         makeItem(en ? @"Auto-Fade on Text Select" : @"选字/输入时自动半透明", catmac::CMD_TEXT_FADE,    self, st.textFade),
         makeItem(en ? @"Hide from Screen Capture" : @"截图/录屏时隐藏",       catmac::CMD_HIDE_CAPTURE, self, st.hideCapture),

@@ -87,9 +87,9 @@ public:
         return true;
     }
 
-    // Re-match the display's native color space if the panel moved to a monitor with a different profile.
-    void syncDisplayColorSpace() {
-        CGColorSpaceRef target = copyDisplayColorSpace(panel_);
+    // Re-match the target display's native color space when moving to a monitor with a different profile.
+    void syncDisplayColorSpace(CGDirectDisplayID targetDisplayId = kCGNullDirectDisplay) {
+        CGColorSpaceRef target = copyDisplayColorSpace(panel_, targetDisplayId);
         if (!target) return;
         if (colorSpace_ && CFEqual(colorSpace_, target)) {
             CGColorSpaceRelease(target);
@@ -253,15 +253,30 @@ public:
     bool visible() const { return visible_; }
     NSPanel* panel() const { return panel_; }
 
-private:
-    static CGColorSpaceRef copyDisplayColorSpace(NSPanel* panel) {
-        // Match the display's native color space so QuartzCore's CARequiresColorMatching
+    static CGColorSpaceRef copyDisplayColorSpace(NSPanel* panel, CGDirectDisplayID targetDisplayId = kCGNullDirectDisplay) {
+        // Match the target display's native color space so QuartzCore's CARequiresColorMatching
         // returns false and skips per-frame CPU vImage sRGB->Display P3 conversion.
-        NSScreen* scr = (panel && panel.screen) ? panel.screen : [NSScreen mainScreen];
+        NSScreen* scr = nil;
+        if (targetDisplayId != kCGNullDirectDisplay) {
+            for (NSScreen* cand in [NSScreen screens]) {
+                NSNumber* num = cand.deviceDescription[@"NSScreenNumber"];
+                if (num && static_cast<CGDirectDisplayID>(num.unsignedIntValue) == targetDisplayId) {
+                    scr = cand;
+                    break;
+                }
+            }
+            if (!scr) {
+                CGColorSpaceRef cgCs = CGDisplayCopyColorSpace(targetDisplayId);
+                if (cgCs) return cgCs;
+            }
+        }
+        if (!scr) scr = (panel && panel.screen) ? panel.screen : [NSScreen mainScreen];
         CGColorSpaceRef cs = (scr && scr.colorSpace) ? scr.colorSpace.CGColorSpace : nullptr;
         if (cs) return CGColorSpaceRetain(cs);
         return CGColorSpaceCreateDeviceRGB();
     }
+
+private:
 
     bool presentImageInternal(CGImageRef img, double cgX, double cgY, double dipW, double dipH,
                               double backingScale, uint8_t alpha, bool updateContents) {

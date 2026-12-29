@@ -198,6 +198,7 @@ struct MacApp {
     bool autoPauseFullscreen = true;
     bool hideFromCapture = false;
     bool funAnimations = true;
+    bool showPawPads = true;    // default ON; toggleable in Settings
     bool showPawprints = false; // default OFF; toggleable in Settings
     bool fadeOnTextSelect = true;
     bool userPaused = false;
@@ -351,6 +352,7 @@ struct MacApp {
             followSpeed = cat::normalizeFollowSpeed(fs);
         }
         int sp = 0; if (f >> sp && (sp == 0 || sp == 1)) showPawprints = (sp != 0);
+        int pp = 1; if (f >> pp && (pp == 0 || pp == 1)) showPawPads = (pp != 0);
         catAlpha = catAlphaTarget = 255.0 * (opacityPct / 100.0);
         return true;
     }
@@ -368,7 +370,8 @@ struct MacApp {
           << static_cast<int>(langMode) << "\n"
           << opacityPct << "\n"
           << static_cast<int>(followSpeed) << "\n"
-          << (showPawprints ? 1 : 0) << "\n";
+          << (showPawprints ? 1 : 0) << "\n"
+          << (showPawPads ? 1 : 0) << "\n";
         f.flush();
         return f.good();
     }
@@ -412,6 +415,8 @@ struct MacApp {
             }
             if ([ud objectForKey:@"CatCursor.ShowPawprints"])
                 showPawprints = [ud boolForKey:@"CatCursor.ShowPawprints"];
+            if ([ud objectForKey:@"CatCursor.ShowPawPads"])
+                showPawPads = [ud boolForKey:@"CatCursor.ShowPawPads"];
             catAlpha = catAlphaTarget = 255.0 * (opacityPct / 100.0);
             return true;
         }
@@ -434,6 +439,7 @@ struct MacApp {
             [ud setInteger:opacityPct forKey:@"CatCursor.OpacityPct"];
             [ud setInteger:static_cast<NSInteger>(followSpeed) forKey:@"CatCursor.FollowSpeed"];
             [ud setBool:showPawprints forKey:@"CatCursor.ShowPawprints"];
+            [ud setBool:showPawPads forKey:@"CatCursor.ShowPawPads"];
             [ud synchronize];
         }
     }
@@ -481,6 +487,7 @@ struct MacApp {
             if (!slot.win.panel()) {
                 if (slot.win.create(pawLevel)) {
                     slot.win.setExcludeFromCapture(hideFromCapture);
+                    if (curDisplayId != kCGNullDirectDisplay) slot.win.syncDisplayColorSpace(curDisplayId);
                 }
             }
         }
@@ -503,6 +510,7 @@ struct MacApp {
         if (!slot.win.panel()) {
             if (!slot.win.create(pawLevel)) return;
             slot.win.setExcludeFromCapture(hideFromCapture);
+            if (curDisplayId != kCGNullDirectDisplay) slot.win.syncDisplayColorSpace(curDisplayId);
         }
         slot.win.setLevel(pawLevel);
 
@@ -685,11 +693,11 @@ struct MacApp {
         viewW = monRect.width();
         viewH = monRect.height();
         if (monChanged) {
-            catWin.syncDisplayColorSpace();
-            yarnWin.syncDisplayColorSpace();
-            cursorMgr.syncDisplayColorSpace();
+            catWin.syncDisplayColorSpace(curDisplayId);
+            yarnWin.syncDisplayColorSpace(curDisplayId);
+            cursorMgr.syncDisplayColorSpace(curDisplayId);
             for (auto& s : pawPool) {
-                if (s.win.panel()) s.win.syncDisplayColorSpace();
+                if (s.win.panel()) s.win.syncDisplayColorSpace(curDisplayId);
             }
         }
         updateSpriteSizes();
@@ -1276,6 +1284,7 @@ struct MacApp {
         opts.coat = coat;
         opts.hasView = true;
         opts.view[0] = 0.0; opts.view[1] = 0.0; opts.view[2] = viewW; opts.view[3] = viewH;
+        opts.showPawPads = showPawPads;
         opts.clipNoteAlpha = p.clipNoteAlpha;
         opts.clipNoteToss = p.clipNoteToss;
         rig.draw(ctx, p.pose, opts);
@@ -1487,6 +1496,7 @@ struct MacApp {
         st.isEnglish = useEnglish();
         st.autoPauseFs = autoPauseFullscreen;
         st.funAnims = funAnimations;
+        st.showPawPads = showPawPads;
         st.showPawprints = showPawprints;
         st.textFade = fadeOnTextSelect;
         st.hideCapture = hideFromCapture;
@@ -1575,6 +1585,10 @@ struct MacApp {
                 if (ctrl) ctrl->setFunAnimations(funAnimations);
                 savePrefs(); redrawNow = true;
                 break;
+            case catmac::CMD_PAW_PADS:
+                showPawPads = !showPawPads;
+                savePrefs(); redrawNow = true;
+                break;
             case catmac::CMD_PAWPRINTS:
                 showPawprints = !showPawprints;
                 if (!showPawprints) clearPawprints(true);
@@ -1645,7 +1659,7 @@ struct MacApp {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (!appPtr->closing) {
                     [NSApp activateIgnoringOtherApps:YES];
-                    NSString* curVer = [NSString stringWithUTF8String:cat::kAppVersion] ?: @"1.1.5";
+                    NSString* curVer = [NSString stringWithUTF8String:cat::kAppVersion] ?: @CATCURSOR_VERSION_STR;
                     NSAlert* alert = [[NSAlert alloc] init];
                     if (!latestTag.empty()) {
                         std::string dispTag = (latestTag[0] == 'v' || latestTag[0] == 'V') ? latestTag : ("v" + latestTag);
@@ -2355,6 +2369,7 @@ int runSelfTest() {
         tmpApp.opacityPct = 70;
         tmpApp.followSpeed = 180;
         tmpApp.showPawprints = true;
+        tmpApp.showPawPads = false;
         std::string tmpPref = "/tmp/catcursor_mac_selftest_prefs.txt";
         check(tmpApp.savePrefsToFile(tmpPref), "Preferences save to file");
         MacApp loaded;
@@ -2368,7 +2383,8 @@ int runSelfTest() {
               loaded.langMode == LangMode::En &&
               loaded.opacityPct == 70 &&
               loaded.followSpeed == 180 &&
-              loaded.showPawprints == true,
+              loaded.showPawprints == true &&
+              loaded.showPawPads == false,
               "Preferences reload round-trip");
         check(cat::compareSemVer("1.1.4", "v1.1.5") == -1 &&
               cat::compareSemVer("1.1.5", "v1.1.5") == 0 &&

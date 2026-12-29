@@ -41,6 +41,7 @@ public:
         bool isEnglish = false;    // resolved display language
         bool autoPauseFs = true;
         bool funAnims = true;
+        bool showPawPads = true;
         bool showPawprints = false;
         bool textFade = true;
         bool hideCapture = false;
@@ -64,7 +65,7 @@ public:
         UINT followReset, followClassic;
         UINT fpsAuto, fps60, fps30;
         UINT langAuto, langZh, langEn;
-        UINT autoFs, funAnims, pawprints, textFade, hideCapture, autoStart;
+        UINT autoFs, funAnims, pawPads, pawprints, textFade, hideCapture, autoStart;
         UINT checkUpdates;
         UINT togglePause, exitApp;
     };
@@ -155,13 +156,28 @@ public:
         followSpeedDirty_ = false;
         mainTrackingLeave_ = false;
         useNativeAcrylic_ = false;
+        openedAtMs_ = 0;
+        reclaimPosted_ = false;
         if (wasOpen) {
             SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
         }
     }
 
+    bool wasJustOpened() const {
+        return isOpen() && openedAtMs_ != 0 && (GetTickCount64() - openedAtMs_) < 220;
+    }
+
     bool wasJustDismissedByTray() const {
         return dismissedByTrayMs_ != 0 && (GetTickCount64() - dismissedByTrayMs_) < 260;
+    }
+
+    void markDismissedByTray() {
+        dismissedByTrayMs_ = GetTickCount64();
+    }
+
+    bool isOutsideWorkRect(POINT pt) const {
+        return pt.x < workRect_.left || pt.x >= workRect_.right ||
+               pt.y < workRect_.top  || pt.y >= workRect_.bottom;
     }
 
     void setExcludeFromCapture(bool exclude) {
@@ -205,17 +221,23 @@ public:
         int padPhys   = static_cast<int>(std::lround(padDip_ * dpi_));
 
         int margin = static_cast<int>(std::lround(8.0 * dpi_));
+        int gap = static_cast<int>(std::lround(8.0 * dpi_));
         int cardLeft = anchorPt.x - cardPhysW / 2;
         cardLeft = std::clamp(cardLeft, static_cast<int>(workRect_.left) + margin,
                               std::max(static_cast<int>(workRect_.left) + margin,
                                        static_cast<int>(workRect_.right) - cardPhysW - margin));
 
-        int cardTop = anchorPt.y - cardPhysH - static_cast<int>(std::lround(8.0 * dpi_));
-        if (cardTop < workRect_.top + margin) {
-            cardTop = static_cast<int>(workRect_.bottom) - cardPhysH - margin;
-        }
-        if (cardTop < workRect_.top + margin) {
-            cardTop = static_cast<int>(workRect_.top) + margin;
+        // Open BELOW cursor when triggered from a top-anchored bar (e.g. MyDockFinder top bar or top taskbar),
+        // and ABOVE cursor when triggered from a bottom-anchored taskbar (standard Windows 11/10).
+        int workMidY = (static_cast<int>(workRect_.top) + static_cast<int>(workRect_.bottom)) / 2;
+        int cardTop = 0;
+        if (anchorPt.y < workMidY) {
+            cardTop = std::max(static_cast<int>(workRect_.top) + margin, static_cast<int>(anchorPt.y) + gap);
+        } else {
+            cardTop = static_cast<int>(anchorPt.y) - cardPhysH - gap;
+            if (cardTop < workRect_.top + margin) {
+                cardTop = std::max(static_cast<int>(workRect_.top) + margin, static_cast<int>(anchorPt.y) + gap);
+            }
         }
         if (cardTop + cardPhysH > workRect_.bottom - margin) {
             cardTop = std::max(static_cast<int>(workRect_.top) + margin,
@@ -275,10 +297,11 @@ public:
         }
 
         renderMainAndPresent();
+        openedAtMs_ = GetTickCount64();
+        reclaimPosted_ = false;
         if (showVisible_) {
             ShowWindow(mainSurf_.hwnd, SW_SHOW);
-            SetForegroundWindow(mainSurf_.hwnd);
-            SetFocus(mainSurf_.hwnd);
+            activateForeground(mainSurf_.hwnd);
             if (useNativeAcrylic_) {
                 InvalidateRect(mainSurf_.hwnd, nullptr, FALSE);
                 UpdateWindow(mainSurf_.hwnd);
@@ -378,6 +401,7 @@ public:
 
 private:
     static constexpr wchar_t kClassName[] = L"CatCursorLiquidGlassMenu";
+    static constexpr UINT WM_APP_RECLAIM_FOCUS = WM_APP + 0x41;
     static constexpr double FALLBACK_SHADOW_PAD = 12.0;
     static constexpr double CARD_R = 8.0; // Windows 11 MenuFlyout native corner radius
     static constexpr double ROW_H  = 31.0;
@@ -515,6 +539,24 @@ private:
         return self->handleMessage(hwnd, msg, wp, lp);
     }
 
+    // Reliably transfer foreground focus even when triggered via 3rd-party tray hosts (e.g. MyDockFinder)
+    // whose process holds Windows' foreground lock; attaches only for this call and immediately detaches.
+    static void activateForeground(HWND hwnd) {
+        if (!hwnd || !IsWindow(hwnd)) return;
+        HWND fg = GetForegroundWindow();
+        DWORD fgTid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+        DWORD curTid = GetCurrentThreadId();
+        bool attached = (fgTid != 0 && fgTid != curTid && AttachThreadInput(curTid, fgTid, TRUE) != FALSE);
+        SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        BringWindowToTop(hwnd);
+        SetForegroundWindow(hwnd);
+        SetActiveWindow(hwnd);
+        SetFocus(hwnd);
+        if (attached) {
+            AttachThreadInput(curTid, fgTid, FALSE);
+        }
+    }
+
     static bool isWindowTaskbarOrTray(HWND h) {
         if (!h) return false;
         HWND root = GetAncestor(h, GA_ROOT);
@@ -549,12 +591,29 @@ private:
                 if (LOWORD(wp) == WA_INACTIVE) {
                     HWND other = reinterpret_cast<HWND>(lp);
                     if (other != nullptr && (other == subSurf_.hwnd || other == mainSurf_.hwnd)) return 0;
+                    if (!isSub && openedAtMs_ != 0 && (GetTickCount64() - openedAtMs_) < 220) {
+                        // Debounce transient WA_INACTIVE fired right on popup by 3rd-party docks (e.g. MyDockFinder);
+                        // schedule a single deferred foreground reclaim so later outside clicks still dismiss cleanly.
+                        if (showVisible_ && !reclaimPosted_) {
+                            reclaimPosted_ = true;
+                            PostMessageW(hwnd, WM_APP_RECLAIM_FOCUS, 0, 0);
+                        }
+                        return 0;
+                    }
                     POINT pt{};
                     GetCursorPos(&pt);
-                    if (isWindowTaskbarOrTray(WindowFromPoint(pt))) {
+                    if (isWindowTaskbarOrTray(WindowFromPoint(pt)) || isOutsideWorkRect(pt)) {
                         dismissedByTrayMs_ = GetTickCount64();
                     }
                     close();
+                }
+                return 0;
+            case WM_APP_RECLAIM_FOCUS:
+                reclaimPosted_ = false;
+                if (!isSub && showVisible_ && isOpen() && openedAtMs_ != 0 && (GetTickCount64() - openedAtMs_) < 300) {
+                    if (GetForegroundWindow() != mainSurf_.hwnd) {
+                        activateForeground(mainSurf_.hwnd);
+                    }
                 }
                 return 0;
             case WM_CAPTURECHANGED:
@@ -895,6 +954,7 @@ private:
             addDiv();
             addToggle(ids_.autoFs,      0, L"全屏/游戏自动静默",     L"Auto-Pause in Fullscreen");
             addToggle(ids_.funAnims,    1, L"趣味互动彩蛋",          L"Playful Animations");
+            addToggle(ids_.pawPads,     6, L"小粉肉垫",              L"Pink Paw Pads");
             addToggle(ids_.pawprints,   5, L"走路脚印",              L"Walking Pawprints");
             addToggle(ids_.textFade,    2, L"选字/输入时自动半透明", L"Auto-Fade on Text Select");
             addToggle(ids_.hideCapture, 3, L"截图/录屏时隐藏",       L"Hide from Screen Capture");
@@ -1295,6 +1355,7 @@ private:
                 case 3: return st.hideCapture;
                 case 4: return st.autoStart;
                 case 5: return st.showPawprints;
+                case 6: return st.showPawPads;
             }
         } else if (it.kind == RowKind::Radio) {
             switch (it.subIdx) {
@@ -1674,6 +1735,8 @@ private:
     bool mainTrackingLeave_ = false;
     bool subTrackingLeave_ = false;
     ULONGLONG dismissedByTrayMs_ = 0;
+    ULONGLONG openedAtMs_ = 0;
+    bool reclaimPosted_ = false;
 
     HDC textDC_ = nullptr;
     HBITMAP textDib_ = nullptr;

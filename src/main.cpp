@@ -69,6 +69,7 @@ constexpr UINT IDM_YARN_ALWAYS       = 1040;
 constexpr UINT IDM_YARN_HIDE_FILE    = 1041;
 constexpr UINT IDM_YARN_OFF          = 1042;
 constexpr UINT IDM_PAWPRINTS         = 1043;
+constexpr UINT IDM_PAW_PADS          = 1044;
 constexpr UINT IDM_LANG_AUTO         = 1045;
 constexpr UINT IDM_LANG_ZH           = 1046;
 constexpr UINT IDM_LANG_EN           = 1047;
@@ -829,6 +830,7 @@ struct App {
     bool autoPauseFullscreen = true;
     bool hideFromCapture = false;
     bool funAnimations = true;
+    bool showPawPads = true;    // default ON; toggleable in Settings
     bool showPawprints = false; // default OFF; toggleable in Settings
     bool fadeOnTextSelect = true;
     bool userPaused = false;
@@ -999,6 +1001,10 @@ struct App {
         if (f >> sp && (sp == 0 || sp == 1)) {
             showPawprints = (sp != 0);
         }
+        int pp = 1;
+        if (f >> pp && (pp == 0 || pp == 1)) {
+            showPawPads = (pp != 0);
+        }
         catAlpha = catAlphaTarget = 255.0 * (opacityPct / 100.0);
         return true;
     }
@@ -1016,7 +1022,8 @@ struct App {
           << static_cast<int>(langMode) << "\n"
           << opacityPct << "\n"
           << static_cast<int>(followSpeed) << "\n"
-          << (showPawprints ? 1 : 0) << "\n";
+          << (showPawprints ? 1 : 0) << "\n"
+          << (showPawPads ? 1 : 0) << "\n";
         f.flush();
         return f.good();
     }
@@ -1063,6 +1070,7 @@ struct App {
             anyLoaded = true;
         }
         if (readDword(L"ShowPawprints", v) && v <= 1) { showPawprints = (v != 0); anyLoaded = true; }
+        if (readDword(L"ShowPawPads", v) && v <= 1) { showPawPads = (v != 0); anyLoaded = true; }
         catAlpha = catAlphaTarget = 255.0 * (opacityPct / 100.0);
         RegCloseKey(key);
         return anyLoaded;
@@ -1096,6 +1104,7 @@ struct App {
         writeDword(L"OpacityPct", static_cast<DWORD>(opacityPct));
         writeDword(L"FollowSpeed", static_cast<DWORD>(followSpeed));
         writeDword(L"ShowPawprints", showPawprints ? 1u : 0u);
+        writeDword(L"ShowPawPads", showPawPads ? 1u : 0u);
         RegCloseKey(key);
         return ok;
     }
@@ -1372,7 +1381,7 @@ struct App {
             IDM_FOLLOW_RESET, IDM_FOLLOW_CLASSIC,
             IDM_FPS_AUTO, IDM_FPS_60, IDM_FPS_30,
             IDM_LANG_AUTO, IDM_LANG_ZH, IDM_LANG_EN,
-            IDM_AUTO_FS, IDM_FUN_ANIMS, IDM_PAWPRINTS, IDM_TEXT_FADE, IDM_HIDE_CAPTURE, IDM_AUTOSTART,
+            IDM_AUTO_FS, IDM_FUN_ANIMS, IDM_PAW_PADS, IDM_PAWPRINTS, IDM_TEXT_FADE, IDM_HIDE_CAPTURE, IDM_AUTOSTART,
             IDM_CHECK_UPDATES,
             IDM_TOGGLE, IDM_EXIT
         };
@@ -1391,6 +1400,7 @@ struct App {
         st.isEnglish = useEnglish();
         st.autoPauseFs = autoPauseFullscreen;
         st.funAnims = funAnimations;
+        st.showPawPads = showPawPads;
         st.showPawprints = showPawprints;
         st.textFade = fadeOnTextSelect;
         st.hideCapture = hideFromCapture;
@@ -1489,6 +1499,11 @@ struct App {
             case IDM_FUN_ANIMS:
                 funAnimations = !funAnimations;
                 if (ctrl) ctrl->setFunAnimations(funAnimations);
+                savePrefs();
+                redrawNow = true;
+                break;
+            case IDM_PAW_PADS:
+                showPawPads = !showPawPads;
                 savePrefs();
                 redrawNow = true;
                 break;
@@ -1592,6 +1607,8 @@ struct App {
 
     void showTrayMenu() {
         if (trayMenu.isOpen()) {
+            // Ignore duplicate back-to-back WM_RBUTTONUP + WM_CONTEXTMENU posted by 3rd-party docks (e.g. MyDockFinder)
+            if (trayMenu.wasJustOpened()) return;
             trayMenu.close();
             return;
         }
@@ -1905,9 +1922,16 @@ struct App {
         bool woke = false;
         while (mouseRing.pop(ev)) {
             if (suspended || closing) continue;
-            if (trayMenu.containsScreenPoint(ev.pt) &&
+            if (trayMenu.isOpen() &&
                 (ev.msg == WM_LBUTTONDOWN || ev.msg == WM_RBUTTONDOWN || ev.msg == WM_MBUTTONDOWN)) {
-                continue;
+                if (trayMenu.containsScreenPoint(ev.pt)) {
+                    continue;
+                }
+                // Fallback outside-click dismiss if a 3rd-party dock prevented foreground activation
+                if (!trayMenu.wasJustOpened() && GetForegroundWindow() != trayMenu.hwnd()) {
+                    if (trayMenu.isOutsideWorkRect(ev.pt)) trayMenu.markDismissedByTray();
+                    trayMenu.close();
+                }
             }
             woke = true;
             updateMonitorFor(ev.pt);
@@ -2179,6 +2203,7 @@ struct App {
         opts.coat = coat;
         opts.hasView = true;
         opts.view[0] = 0.0; opts.view[1] = 0.0; opts.view[2] = viewW; opts.view[3] = viewH;
+        opts.showPawPads = showPawPads;
         opts.clipNoteAlpha = p.clipNoteAlpha;
         opts.clipNoteToss = p.clipNoteToss;
         rig.draw(ctx, p.pose, opts);
@@ -3301,6 +3326,7 @@ int runSelfTest(HINSTANCE hInst) {
         wApp->opacityPct = 70;
         wApp->followSpeed = 180;
         wApp->showPawprints = true;
+        wApp->showPawPads = false;
 
         std::wstring tmpPref = getExeDir() + L"\\build\\selftest_prefs.txt";
         CreateDirectoryW((getExeDir() + L"\\build").c_str(), nullptr);
@@ -3312,10 +3338,11 @@ int runSelfTest(HINSTANCE hInst) {
             rFile->yarnMode != wApp->yarnMode || rFile->hideFromCapture != wApp->hideFromCapture ||
             rFile->fadeOnTextSelect != wApp->fadeOnTextSelect || rFile->langMode != wApp->langMode ||
             rFile->opacityPct != wApp->opacityPct || rFile->followSpeed != wApp->followSpeed ||
-            rFile->showPawprints != wApp->showPawprints) {
+            rFile->showPawprints != wApp->showPawprints || rFile->showPawPads != wApp->showPawPads) {
             prefsOk = false;
         }
-        // Legacy files (deprecated CatnipWandStatic=2, legacy 0/1/2 FollowSpeed, missing/invalid -> 100, missing ShowPawprints -> false)
+        // Legacy files (deprecated CatnipWandStatic=2, legacy 0/1/2 FollowSpeed, missing/invalid -> 100,
+        // missing ShowPawprints -> false, missing ShowPawPads -> true)
         for (const char* suffix : {"", "-1\n", "3\n", "0\n"}) {
             std::ofstream(tmpPref, std::ios::trunc) << "black\n78\n60\n2\n1\n1\n0\n1\n1\n2\n85\n" << suffix;
             auto legacy = std::make_unique<App>();
@@ -3323,7 +3350,8 @@ int runSelfTest(HINSTANCE hInst) {
                 legacy->cursorStyle != cat::CursorStyle::CatnipWand ||
                 legacy->opacityPct != 85 ||
                 legacy->followSpeed != cat::kFollowSpeedDefault ||
-                legacy->showPawprints != false) prefsOk = false;
+                legacy->showPawprints != false ||
+                legacy->showPawPads != true) prefsOk = false;
         }
         {
             std::ofstream(tmpPref, std::ios::trunc) << "black\n78\n60\n0\n1\n1\n0\n1\n1\n0\n100\n1\n";
@@ -3343,7 +3371,7 @@ int runSelfTest(HINSTANCE hInst) {
             rReg->yarnMode != wApp->yarnMode || rReg->hideFromCapture != wApp->hideFromCapture ||
             rReg->fadeOnTextSelect != wApp->fadeOnTextSelect || rReg->langMode != wApp->langMode ||
             rReg->opacityPct != wApp->opacityPct || rReg->followSpeed != wApp->followSpeed ||
-            rReg->showPawprints != wApp->showPawprints) {
+            rReg->showPawprints != wApp->showPawprints || rReg->showPawPads != wApp->showPawPads) {
             prefsOk = false;
         }
         RegDeleteKeyW(HKEY_CURRENT_USER, kTestReg);
@@ -3914,6 +3942,34 @@ int runSelfTest(HINSTANCE hInst) {
             SendMessageW(tm.subHwnd(), WM_LBUTTONUP, 0, MAKELPARAM(cx, cy));
             if (clickedCmd != IDM_CUR_DOT || tm.isOpen()) trayMenuOk = false;
             tm.close();
+        }
+        // 8) Verify Issue #17 MyDockFinder resilience (open-grace WA_INACTIVE debounce + top-bar downward anchor)
+        //    and Issue #18 Pink Paw Pads toggle inside Settings submenu (subIdx=4)
+        {
+            POINT topBarPt{app.workRect.right - 80, app.workRect.top + 8};
+            if (!tm.open(hInst, topBarPt, app.workRect, app.dpiScale, App::makeTrayCmdIds(),
+                         [&]() { return app.getTrayMenuState(); },
+                         [&](UINT cid, bool) { clickedCmd = cid; ++clickCount; }, false, false)) {
+                trayMenuOk = false;
+            } else {
+                if (!tm.wasJustOpened()) trayMenuOk = false;
+                // Transient WA_INACTIVE immediately on open must NOT dismiss the menu!
+                SendMessageW(tm.hwnd(), WM_ACTIVATE, MAKEWPARAM(WA_INACTIVE, 0), 0);
+                if (!tm.isOpen()) trayMenuOk = false;
+                // Top-anchored trigger must open near the TOP of workRect (below cursor), not jump to bottom!
+                RECT mr{};
+                int workMidY = (app.workRect.top + app.workRect.bottom) / 2;
+                if (!GetWindowRect(tm.hwnd(), &mr) || mr.top >= workMidY) trayMenuOk = false;
+                // Verify IDM_PAW_PADS is present and dispatches in Settings submenu
+                int sx = 0, sy = 0, padX = 0, padY = 0;
+                if (!tm.getMainSubmenuCenter(4, sx, sy)) trayMenuOk = false;
+                SendMessageW(tm.hwnd(), WM_MOUSEMOVE, 0, MAKELPARAM(sx, sy));
+                if (!tm.isSubOpen() || !tm.getSubItemCenterByCmd(IDM_PAW_PADS, padX, padY)) trayMenuOk = false;
+                SendMessageW(tm.subHwnd(), WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(padX, padY));
+                SendMessageW(tm.subHwnd(), WM_LBUTTONUP, 0, MAKELPARAM(padX, padY));
+                if (clickedCmd != IDM_PAW_PADS || tm.isOpen()) trayMenuOk = false;
+                tm.close();
+            }
         }
         if (tm.isOpen() || tm.isSubOpen()) trayMenuOk = false;
         DWORD gdiM1 = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS);

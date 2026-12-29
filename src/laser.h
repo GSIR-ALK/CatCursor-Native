@@ -313,20 +313,21 @@ public:
     }
 
     // Compact black sticker dot with the same warm-white outline and soft shadow as the cat stickers (hotspot 16,16).
+    // Core radius (2.55) matches the red laser dot so small UI controls and text links stay unobstructed.
     static void drawDot(Canvas2D& c, double ox, double oy, double unitScale) {
         c.save();
         c.translate(ox, oy);
         c.scale(unitScale, unitScale);
         constexpr double cx = 16.0, cy = 16.0;
 
-        c.setFillStyle(RGBA{0, 0, 0, 44});
-        c.beginPath(); c.arc(cx + 0.45, cy + 0.65, 5.8, 0.0, TAU); c.fill();
+        c.setFillStyle(RGBA{0, 0, 0, 40});
+        c.beginPath(); c.arc(cx + 0.35, cy + 0.50, 4.20, 0.0, TAU); c.fill();
 
         c.setFillStyle(RGBA::fromHex(0xF6F6F3));
-        c.beginPath(); c.arc(cx, cy, 5.4, 0.0, TAU); c.fill();
+        c.beginPath(); c.arc(cx, cy, 3.85, 0.0, TAU); c.fill();
 
         c.setFillStyle(RGBA::fromHex(0x141414));
-        c.beginPath(); c.arc(cx, cy, 3.5, 0.0, TAU); c.fill();
+        c.beginPath(); c.arc(cx, cy, 2.55, 0.0, TAU); c.fill();
 
         c.restore();
     }

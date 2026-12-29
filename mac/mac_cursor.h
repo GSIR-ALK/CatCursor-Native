@@ -312,12 +312,9 @@ public:
     }
 
     // Re-match cursor rasterization & overlay color space when moving onto a monitor with a different profile.
-    void syncDisplayColorSpace() {
-        overlay_.syncDisplayColorSpace();
-        NSScreen* scr = (overlay_.panel() && overlay_.panel().screen) ? overlay_.panel().screen : [NSScreen mainScreen];
-        CGColorSpaceRef target = (scr && scr.colorSpace && scr.colorSpace.CGColorSpace)
-                                     ? CGColorSpaceRetain(scr.colorSpace.CGColorSpace)
-                                     : CGColorSpaceCreateDeviceRGB();
+    void syncDisplayColorSpace(CGDirectDisplayID targetDisplayId = kCGNullDirectDisplay) {
+        overlay_.syncDisplayColorSpace(targetDisplayId);
+        CGColorSpaceRef target = MacLayeredSprite::copyDisplayColorSpace(overlay_.panel(), targetDisplayId);
         if (!target) return;
         if (colorSpace_ && CFEqual(colorSpace_, target)) {
             CGColorSpaceRelease(target);
