@@ -81,11 +81,28 @@ public:
         panel.contentView = view;
         panel_ = panel;
         layer_ = layer;
-        colorSpace_ = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-        if (!colorSpace_) colorSpace_ = CGColorSpaceCreateDeviceRGB();
+        colorSpace_ = copyDisplayColorSpace(panel);
         visible_ = false;
         lastAlpha_ = 255;
         return true;
+    }
+
+    // Re-match the display's native color space if the panel moved to a monitor with a different profile.
+    void syncDisplayColorSpace() {
+        CGColorSpaceRef target = copyDisplayColorSpace(panel_);
+        if (!target) return;
+        if (colorSpace_ && CFEqual(colorSpace_, target)) {
+            CGColorSpaceRelease(target);
+            return;
+        }
+        int prevW = w_, prevH = h_;
+        bool hadSurface = (bitmapCtx_ != nullptr);
+        releaseSurface();
+        if (colorSpace_) CGColorSpaceRelease(colorSpace_);
+        colorSpace_ = target;
+        if (hadSurface && prevW > 0 && prevH > 0) {
+            ensureSize(prevW, prevH);
+        }
     }
 
     void ensureSize(int physW, int physH) {
@@ -201,13 +218,11 @@ public:
         }
     }
 
-    // Zero-allocation hardware opacity update (used for fading pawprints without recreating CGImage!)
+    // Zero-allocation, zero-WindowServer-fence hardware opacity update via CALayer.opacity.
+    // Avoids NSWindow.alphaValue which triggers _NSCGSTransactionGetEntanglingHandle_ / _CASCreateFencePort IPC!
     void setAlpha(uint8_t alpha) {
-        if (!panel_ || !visible_ || alpha == lastAlpha_) return;
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        panel_.alphaValue = static_cast<CGFloat>(alpha) / 255.0;
-        [CATransaction commit];
+        if (!layer_ || !visible_ || alpha == lastAlpha_) return;
+        layer_.opacity = static_cast<float>(alpha) / 255.0f;
         lastAlpha_ = alpha;
     }
 
@@ -239,14 +254,24 @@ public:
     NSPanel* panel() const { return panel_; }
 
 private:
+    static CGColorSpaceRef copyDisplayColorSpace(NSPanel* panel) {
+        // Match the display's native color space so QuartzCore's CARequiresColorMatching
+        // returns false and skips per-frame CPU vImage sRGB->Display P3 conversion.
+        NSScreen* scr = (panel && panel.screen) ? panel.screen : [NSScreen mainScreen];
+        CGColorSpaceRef cs = (scr && scr.colorSpace) ? scr.colorSpace.CGColorSpace : nullptr;
+        if (cs) return CGColorSpaceRetain(cs);
+        return CGColorSpaceCreateDeviceRGB();
+    }
+
     bool presentImageInternal(CGImageRef img, double cgX, double cgY, double dipW, double dipH,
                               double backingScale, uint8_t alpha, bool updateContents) {
         NSRect targetFrame = cgToAppKitRect(cgX, cgY, dipW, dipH);
-        bool frameChanged = (!hasFrame_ ||
-                             std::fabs(targetFrame.origin.x - lastFrame_.origin.x) > 0.01 ||
-                             std::fabs(targetFrame.origin.y - lastFrame_.origin.y) > 0.01 ||
-                             std::fabs(targetFrame.size.width - lastFrame_.size.width) > 0.01 ||
-                             std::fabs(targetFrame.size.height - lastFrame_.size.height) > 0.01);
+        bool posChanged = (!hasFrame_ ||
+                           std::fabs(targetFrame.origin.x - lastFrame_.origin.x) > 0.01 ||
+                           std::fabs(targetFrame.origin.y - lastFrame_.origin.y) > 0.01);
+        bool sizeChanged = (!hasFrame_ ||
+                            std::fabs(targetFrame.size.width - lastFrame_.size.width) > 0.01 ||
+                            std::fabs(targetFrame.size.height - lastFrame_.size.height) > 0.01);
 
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
@@ -256,13 +281,16 @@ private:
         if (updateContents) {
             layer_.contents = (__bridge id)img;
         }
-        if (frameChanged) {
+        if (sizeChanged) {
             [panel_ setFrame:targetFrame display:NO];
             lastFrame_ = targetFrame;
             hasFrame_ = true;
+        } else if (posChanged) {
+            [panel_ setFrameOrigin:targetFrame.origin];
+            lastFrame_.origin = targetFrame.origin;
         }
         if (alpha != lastAlpha_) {
-            panel_.alphaValue = static_cast<CGFloat>(alpha) / 255.0;
+            layer_.opacity = static_cast<float>(alpha) / 255.0f;
             lastAlpha_ = alpha;
         }
         if (!visible_) {
