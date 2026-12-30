@@ -46,6 +46,7 @@ Windows and macOS share the exact same **pure C++20 software rendering pipeline 
      - **Drag Yarn Ball**: `Hide on File Drag` (default — hides the yarn ball during Explorer/Finder/desktop file drags while keeping the cursor visible and showing a cute front-paw push pose) / `Always Show` / `Off (Push Pose Only)` (no yarn ball on any drag, `Stretch` push animation only).
    - **Settings (grouped submenu)**:
      - **Frame Rate Cap**: `Auto (Adaptive)` (up to 120 Hz with CPU headroom) / `60 FPS` / `30 FPS`.
+   - **Shortcut (submenu, Windows only)**: `Alt+Q` (default) pauses/resumes the cat globally. Choose `Change Shortcut…` and press a new combo to record it (regular keys need Ctrl/Alt/Shift, F1–F24 can be used alone, `Esc` cancels, Win-key combos are not supported), or `Reset to Default` to go back to `Alt+Q`. If another app already owns the combo, the panel says so and keeps your previous shortcut; if `Alt+Q` is taken at startup the cat still runs and the submenu shows that the shortcut is inactive (it may be taken by another app), so you can change it anytime.
      - **Auto-Pause in Fullscreen** (default on): Automatically hides the cat, restores the system cursor, and pauses high-rate polling (0% CPU) during fullscreen games or fullscreen video players (on macOS, fullscreen browsers/IDEs keep showing the cat normally).
      - **Playful Animations** (default on): Enables all zero-overhead easter-egg animations (loading spinner, triple-click/wake meow, pounce butt-wiggle, big stretch, screen-edge upright wall stretch, head shake, paw grooming & tail chase, Copy note carry / Paste toss, taskbar/Dock edge perch, head-boop startle).
      - **Pink Paw Pads** (default on): Displays coat-matched 3D pink paw pads when lifting paws, swatting, or rolling belly-up; toggle off anytime for minimalist solid paws.
@@ -55,7 +56,7 @@ Windows and macOS share the exact same **pure C++20 software rendering pipeline 
      - **Launch at Startup / Login** (default off): Registers a per-user entry (`HKCU\...\CurrentVersion\Run\CatCursor` on Windows; `~/Library/LaunchAgents/com.catcursor.native.plist` on macOS) and cleans it up when toggled off.
      - **Language / 语言**: `Auto (System)` (Simplified Chinese on Chinese OS, English on all others) / `简体中文` / `English`.
      - **Check for Updates**: Displays the current version and checks GitHub Releases on demand with zero background network activity or idle memory overhead.
-   - **Bottom Actions**: **Pause Cat / Resume Cat** and **Exit / Quit**.
+   - **Bottom Actions**: **Pause Cat / Resume Cat** (shows the current shortcut on Windows) and **Exit / Quit**.
 4. **Portable Persistence**: Settings are saved in `preferences.txt` beside the app, with an automatic OS-native fallback (`HKCU\Software\CatCursor` on Windows / `NSUserDefaults` on macOS) so preferences persist even from read-only folders.
 
 ---

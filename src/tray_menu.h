@@ -49,12 +49,29 @@ public:
         bool userPaused = false;
         bool autoPaused = false;
         double liveFps = 0.0;
+        std::wstring pauseHotkey = L"Alt+Q"; // display text of the configured pause hotkey
+        bool pauseHotkeyActive = true;        // false when RegisterHotKey failed / temporarily suspended
     };
 
     using ActionCallback      = std::function<void(UINT cmdId, bool closeAfter)>;
     using OpacityCallback     = std::function<void(int pct, bool saveNow)>;
     using FollowSpeedCallback = std::function<void(int speedVal, bool saveNow)>;
     using StateGetter         = std::function<State()>;
+    using HotkeyTryCallback    = std::function<std::wstring(const cat::HotkeySpec& hk)>; // empty=accepted
+    using HotkeyVoidCallback   = std::function<void()>;
+
+    // Recording session hooks: App suspends the old hotkey on begin, tries to register a new one
+    // on accept (empty result = saved & switched), and restores the old hotkey on cancel/close.
+    struct HotkeyCallbacks {
+        HotkeyVoidCallback onBegin;
+        HotkeyTryCallback  onAccept;
+        HotkeyVoidCallback onCancel;
+    };
+
+    static constexpr const wchar_t* kInvalidZh = L"请按一个普通键并带上 Ctrl/Alt/Shift（F1–F24 除外）";
+    static constexpr const wchar_t* kInvalidEn = L"Press a regular key with Ctrl, Alt, or Shift (F1–F24 excepted).";
+    static constexpr const wchar_t* kTakenZh   = L"已被其他程序占用，换一个";
+    static constexpr const wchar_t* kTakenEn   = L"That shortcut is taken by another app. Try another one.";
 
     struct CmdIds {
         UINT coatBlack, coatOrange, coatCalico, coatJianzhou;
@@ -67,6 +84,7 @@ public:
         UINT langAuto, langZh, langEn;
         UINT autoFs, funAnims, pawPads, pawprints, textFade, hideCapture, autoStart;
         UINT checkUpdates;
+        UINT hotkeyEdit, hotkeyReset;
         UINT togglePause, exitApp;
     };
 
@@ -96,6 +114,58 @@ public:
             }
         }
         return false;
+    }
+
+    bool getSubStatusCenter(int& outX, int& outY) const {
+        for (const auto& it : subItems_) {
+            if (it.kind == RowKind::Status) {
+                outX = static_cast<int>(std::lround((it.x + it.w * 0.5) * dpi_));
+                outY = static_cast<int>(std::lround((it.y + it.h * 0.5) * dpi_));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool isRecordingHotkey() const { return recording_; }
+    const std::wstring& recordingError() const { return recordingError_; }
+    double mainCardWidthDip() const { return mainCardW_; }
+    double subCardWidthDip() const { return subCardW_; }
+    double recordCardWidthDip() const { return recordCardW_; }
+
+    // Shared by WndProc key capture and automated self-test. mods uses hotkey.h bits (Alt=1,Ctrl=2,Shift=4).
+    bool handleRecordingKey(UINT vk, UINT mods, bool winDown) {
+        if (!recording_) return false;
+        State st = getState_ ? getState_() : State{};
+        if (vk == VK_ESCAPE) {
+            close();
+            return true;
+        }
+        if (cat::isModifierVk(vk)) {
+            // Modifier-only presses are ignored; keep waiting for a regular key.
+            return true;
+        }
+        cat::HotkeySpec hk{mods, vk};
+        if (winDown || !cat::isValidHotkey(hk)) {
+            recordingError_ = st.isEnglish ? kInvalidEn : kInvalidZh;
+            refreshRecordingLayout();
+            return true;
+        }
+        std::wstring err;
+        if (hotkeyCb_.onAccept) {
+            err = hotkeyCb_.onAccept(hk);
+        } else {
+            err = st.isEnglish ? kTakenEn : kTakenZh;
+        }
+        if (err.empty()) {
+            recording_ = false;
+            recordingError_.clear();
+            close();
+        } else {
+            recordingError_ = err;
+            refreshRecordingLayout();
+        }
+        return true;
     }
 
     bool getMainSubmenuCenter(int subIdx, int& outX, int& outY) const {
@@ -146,6 +216,12 @@ public:
             int finalSpd = getState_ ? getState_().followSpeed : 100;
             onFollowSpeed_(finalSpd, true);
         }
+        if (recording_) {
+            recording_ = false;
+            recordingError_.clear();
+            auto cb = hotkeyCb_.onCancel;
+            if (cb) cb();
+        }
         closeSubmenu();
         destroySurface(mainSurf_);
         releaseSharedResources();
@@ -158,6 +234,8 @@ public:
         useNativeAcrylic_ = false;
         openedAtMs_ = 0;
         reclaimPosted_ = false;
+        recordingError_.clear();
+        hotkeyCb_ = {};
         if (wasOpen) {
             SetProcessWorkingSetSize(GetCurrentProcess(), static_cast<SIZE_T>(-1), static_cast<SIZE_T>(-1));
         }
@@ -190,7 +268,8 @@ public:
     bool open(HINSTANCE hInst, POINT anchorPt, const RECT& workRect, double dpiScale,
               const CmdIds& ids, StateGetter getter, ActionCallback onAction, bool excludeCapture,
               bool showVisible = true, OpacityCallback onOpacity = nullptr,
-              FollowSpeedCallback onFollowSpeed = nullptr) {
+              FollowSpeedCallback onFollowSpeed = nullptr,
+              HotkeyCallbacks hotkeyCallbacks = HotkeyCallbacks()) {
         close();
         dismissedByTrayMs_ = 0;
         hInst_ = hInst;
@@ -199,11 +278,13 @@ public:
         onAction_ = std::move(onAction);
         onOpacity_ = std::move(onOpacity);
         onFollowSpeed_ = std::move(onFollowSpeed);
+        hotkeyCb_ = std::move(hotkeyCallbacks);
         opacityDirty_ = false;
         followSpeedDirty_ = false;
         excludeCapture_ = excludeCapture;
         showVisible_ = showVisible;
         workRect_ = workRect;
+        anchorPt_ = anchorPt;
         dpi_ = std::clamp(dpiScale, 1.0, 3.0);
         darkTheme_ = isSystemDarkMode();
 
@@ -212,7 +293,7 @@ public:
         State st = getState_ ? getState_() : State{};
         bool tryNative = hasWin11DwmAcrylic();
         padDip_ = tryNative ? 0.0 : FALLBACK_SHADOW_PAD;
-        buildMainLayout(st.isEnglish);
+        buildMainLayout(st);
 
         int physW = std::max(64, static_cast<int>(std::lround((mainCardW_ + padDip_ * 2.0) * dpi_)));
         int physH = std::max(64, static_cast<int>(std::lround((mainCardH_ + padDip_ * 2.0) * dpi_)));
@@ -268,7 +349,7 @@ public:
         if (!tryNative) {
             useNativeAcrylic_ = false;
             padDip_ = FALLBACK_SHADOW_PAD;
-            buildMainLayout(st.isEnglish);
+            buildMainLayout(st);
             physW = std::max(64, static_cast<int>(std::lround((mainCardW_ + padDip_ * 2.0) * dpi_)));
             physH = std::max(64, static_cast<int>(std::lround((mainCardH_ + padDip_ * 2.0) * dpi_)));
             padPhys = static_cast<int>(std::lround(padDip_ * dpi_));
@@ -313,18 +394,67 @@ public:
     // Offline preview renderer: composites BOTH the main MenuFlyout AND an open left-cascading submenu
     // (matching TranslucentTB's exact layout!) onto a clean dark or light backdrop for visual verification.
     bool renderPreview(const State& st, const CmdIds& ids, double dpiScale, bool darkBg,
-                       std::vector<uint32_t>& outBgra, int& outW, int& outH, int previewSubIdx = 3) {
+                       std::vector<uint32_t>& outBgra, int& outW, int& outH, int previewSubIdx = 3,
+                       bool previewRecording = false,
+                       const std::wstring& previewRecordingError = L"") {
         ids_ = ids;
         dpi_ = std::clamp(dpiScale, 1.0, 3.0);
         darkTheme_ = darkBg;
         useNativeAcrylic_ = false;
         padDip_ = FALLBACK_SHADOW_PAD;
+        recording_ = false;
+        recordingError_.clear();
+        hotkeyCb_ = {};
 
-        buildMainLayout(st.isEnglish);
+        if (previewRecording) {
+            recordingError_ = previewRecordingError;
+            buildRecordingLayout(st);
+            int mainW = std::max(64, static_cast<int>(std::lround((recordCardW_ + padDip_ * 2.0) * dpi_)));
+            int mainH = std::max(64, static_cast<int>(std::lround((recordCardH_ + padDip_ * 2.0) * dpi_)));
+            if (!createSharedResources(nullptr) || !createSurfaceBuffers(mainSurf_, mainW, mainH)) {
+                destroySurface(mainSurf_);
+                releaseSharedResources();
+                recordingError_.clear();
+                return false;
+            }
+            renderRecordingSurface(mainSurf_, st);
+            outW = mainW;
+            outH = mainH;
+            outBgra.assign(static_cast<size_t>(outW) * outH, 0);
+            for (int y = 0; y < outH; ++y) {
+                double v = static_cast<double>(y) / std::max(1, outH - 1);
+                for (int x = 0; x < outW; ++x) {
+                    double u = static_cast<double>(x) / std::max(1, outW - 1);
+                    uint32_t r = darkBg ? static_cast<uint32_t>(18 + 14 * u) : static_cast<uint32_t>(224 + 12 * (1.0 - u));
+                    uint32_t g = darkBg ? static_cast<uint32_t>(20 + 12 * v) : static_cast<uint32_t>(232 + 10 * v);
+                    uint32_t b = darkBg ? static_cast<uint32_t>(26 + 18 * (1.0 - u)) : static_cast<uint32_t>(244 + 6 * u);
+                    outBgra[static_cast<size_t>(y) * outW + x] = (0xFFu << 24) | (r << 16) | (g << 8) | b;
+                }
+            }
+            for (int y = 0; y < mainH; ++y) {
+                for (int x = 0; x < mainW; ++x) {
+                    uint32_t fg = mainSurf_.bits[static_cast<size_t>(y) * mainW + x];
+                    uint32_t fa = (fg >> 24) & 0xFFu;
+                    if (fa == 0) continue;
+                    uint32_t bg = outBgra[static_cast<size_t>(y) * outW + x];
+                    uint32_t inv = 255u - fa;
+                    uint32_t r = std::min(255u, ((fg >> 16) & 0xFFu) + (((bg >> 16) & 0xFFu) * inv + 127u) / 255u);
+                    uint32_t g = std::min(255u, ((fg >> 8) & 0xFFu)  + (((bg >> 8) & 0xFFu)  * inv + 127u) / 255u);
+                    uint32_t b = std::min(255u, (fg & 0xFFu) + ((bg & 0xFFu) * inv + 127u) / 255u);
+                    outBgra[static_cast<size_t>(y) * outW + x] = (0xFFu << 24) | (r << 16) | (g << 8) | b;
+                }
+            }
+            destroySurface(mainSurf_);
+            releaseSharedResources();
+            recordingError_.clear();
+            return true;
+        }
+
+        buildMainLayout(st);
         openSubIdx_ = previewSubIdx;
         mainHover_ = findMainRowForSub(previewSubIdx);
         subHover_ = -1;
-        buildSubLayout(openSubIdx_, st.isEnglish);
+        buildSubLayout(openSubIdx_, st);
 
         int mainW = std::max(64, static_cast<int>(std::lround((mainCardW_ + padDip_ * 2.0) * dpi_)));
         int mainH = std::max(64, static_cast<int>(std::lround((mainCardH_ + padDip_ * 2.0) * dpi_)));
@@ -415,7 +545,8 @@ private:
         Radio,
         Action,
         Slider,
-        Header
+        Header,
+        Status
     };
 
     enum class IconId {
@@ -426,6 +557,7 @@ private:
         Cursor,
         Interact,
         Settings,
+        Keyboard,
         Pause,
         Exit
     };
@@ -591,7 +723,7 @@ private:
                 if (LOWORD(wp) == WA_INACTIVE) {
                     HWND other = reinterpret_cast<HWND>(lp);
                     if (other != nullptr && (other == subSurf_.hwnd || other == mainSurf_.hwnd)) return 0;
-                    if (!isSub && openedAtMs_ != 0 && (GetTickCount64() - openedAtMs_) < 220) {
+                    if (!recording_ && !isSub && openedAtMs_ != 0 && (GetTickCount64() - openedAtMs_) < 220) {
                         // Debounce transient WA_INACTIVE fired right on popup by 3rd-party docks (e.g. MyDockFinder);
                         // schedule a single deferred foreground reclaim so later outside clicks still dismiss cleanly.
                         if (showVisible_ && !reclaimPosted_) {
@@ -616,6 +748,12 @@ private:
                     }
                 }
                 return 0;
+            case WM_KILLFOCUS:
+                if (recording_ && hwnd == mainSurf_.hwnd) {
+                    close();
+                    return 0;
+                }
+                break;
             case WM_CAPTURECHANGED:
                 if (isSub) {
                     if (subDraggingSlider_) {
@@ -643,6 +781,10 @@ private:
                 }
                 return 0;
             case WM_KEYDOWN:
+                if (recording_ && hwnd == mainSurf_.hwnd) {
+                    captureRecordingKey(wp, lp);
+                    return 0;
+                }
                 if (wp == VK_ESCAPE) {
                     if (isSubOpen()) {
                         closeSubmenu();
@@ -654,7 +796,24 @@ private:
                     return 0;
                 }
                 break;
+            case WM_SYSKEYDOWN:
+                if (recording_ && hwnd == mainSurf_.hwnd) {
+                    captureRecordingKey(wp, lp);
+                    return 0;
+                }
+                break;
+            case WM_KEYUP:
+            case WM_SYSKEYUP:
+                if (recording_ && hwnd == mainSurf_.hwnd) return 0;
+                break;
+            case WM_CHAR:
+            case WM_SYSCHAR:
+            case WM_DEADCHAR:
+            case WM_SYSDEADCHAR:
+                if (recording_ && hwnd == mainSurf_.hwnd) return 0;
+                break;
             case WM_MOUSEMOVE: {
+                if (recording_ && hwnd == mainSurf_.hwnd) return 0;
                 double dx = static_cast<short>(LOWORD(lp)) / dpi_;
                 double dy = static_cast<short>(HIWORD(lp)) / dpi_;
                 if (isSub) {
@@ -697,6 +856,7 @@ private:
                 return 0;
             }
             case WM_MOUSELEAVE:
+                if (recording_ && hwnd == mainSurf_.hwnd) return 0;
                 if (isSub) {
                     subTrackingLeave_ = false;
                     if (!subDraggingSlider_ && (subHover_ != -1 || subPressed_ != -1)) {
@@ -716,6 +876,7 @@ private:
                 }
                 return 0;
             case WM_LBUTTONDOWN: {
+                if (recording_ && hwnd == mainSurf_.hwnd) return 0;
                 double dx = static_cast<short>(LOWORD(lp)) / dpi_;
                 double dy = static_cast<short>(HIWORD(lp)) / dpi_;
                 if (isSub) {
@@ -751,6 +912,7 @@ private:
                 return 0;
             }
             case WM_LBUTTONUP: {
+                if (recording_ && hwnd == mainSurf_.hwnd) return 0;
                 double dx = static_cast<short>(LOWORD(lp)) / dpi_;
                 double dy = static_cast<short>(HIWORD(lp)) / dpi_;
                 if (isSub) {
@@ -771,6 +933,10 @@ private:
                     int idx = hitTest(subItems_, dx, dy);
                     if (idx >= 0 && idx == wasPressed) {
                         UINT cmd = subItems_[idx].cmdId;
+                        if (cmd != 0 && cmd == ids_.hotkeyEdit) {
+                            beginHotkeyRecording();
+                            return 0;
+                        }
                         bool shouldClose = subItems_[idx].closeAfter;
                         auto cb = onAction_;
                         if (shouldClose) {
@@ -810,8 +976,18 @@ private:
                 close();
                 return 0;
             case WM_NCDESTROY:
-                if (hwnd == subSurf_.hwnd) subSurf_.hwnd = nullptr;
-                else if (hwnd == mainSurf_.hwnd) mainSurf_.hwnd = nullptr;
+                if (hwnd == subSurf_.hwnd) {
+                    subSurf_.hwnd = nullptr;
+                } else if (hwnd == mainSurf_.hwnd) {
+                    mainSurf_.hwnd = nullptr;
+                    if (recording_) {
+                        recording_ = false;
+                        recordingError_.clear();
+                        auto cb = hotkeyCb_.onCancel;
+                        hotkeyCb_ = {};
+                        if (cb) cb();
+                    }
+                }
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 return 0;
         }
@@ -825,10 +1001,30 @@ private:
         return -1;
     }
 
+    void captureRecordingKey(WPARAM wp, LPARAM lp) {
+        if (lp & (1L << 30)) return; // ignore auto-repeat while holding the key
+        UINT vk = static_cast<UINT>(wp);
+        if (vk == VK_ESCAPE) {
+            handleRecordingKey(vk, 0, false);
+            return;
+        }
+        bool ctrl  = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        bool alt   = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        bool win = ((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) != 0 ||
+                   ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0;
+        UINT mods = 0;
+        if (ctrl)  mods |= cat::kHotkeyModCtrl;
+        if (alt)   mods |= cat::kHotkeyModAlt;
+        if (shift) mods |= cat::kHotkeyModShift;
+        handleRecordingKey(vk, mods, win);
+    }
+
     static int hitTest(const std::vector<MenuRow>& rows, double dipX, double dipY) {
         for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
             const auto& it = rows[i];
             if (it.kind == RowKind::Header) continue;
+            if (it.kind == RowKind::Status) continue; // read-only status line: never clickable/hoverable
             if (dipX >= it.x && dipX <= it.x + it.w && dipY >= it.y && dipY <= it.y + it.h) {
                 return i;
             }
@@ -836,11 +1032,18 @@ private:
         return -1;
     }
 
-    void buildMainLayout(bool isEnglish) {
+    void buildMainLayout(const State& st) {
+        const bool isEnglish = st.isEnglish;
         mainItems_.clear();
         mainDividers_.clear();
 
-        mainCardW_ = isEnglish ? 204.0 : 184.0;
+        const std::wstring hkText = hotkeyDisplayText(st);
+        double pauseLabelW = std::max(
+            measureTextDip(isEnglish ? L"Pause Cat" : L"暂停猫猫"),
+            measureTextDip(isEnglish ? L"Resume Cat" : L"恢复猫猫"));
+        double hkW = measureTextDip(hkText.c_str());
+        double pauseRowNeed = 34.0 + pauseLabelW + 14.0 + hkW + 10.0 + PAD_H * 2.0 + 4.0;
+        mainCardW_ = std::max(isEnglish ? 204.0 : 184.0, pauseRowNeed);
         const double ox = padDip_;
         const double oy = padDip_;
         const double itemX = ox + PAD_H;
@@ -872,15 +1075,17 @@ private:
 
         addDiv();
 
-        // Group 3: Pause + Exit
-        addRow(RowKind::Action,  IconId::Pause, ids_.togglePause, 0, -1, true, L"暂停猫猫", L"Pause Cat");
-        addRow(RowKind::Action,  IconId::Exit,  ids_.exitApp,     1, -1, true, L"退出",     L"Exit");
+        // Group 3: Shortcut + Pause + Exit
+        addRow(RowKind::Submenu, IconId::Keyboard, 0,                0,  8, false, L"快捷键",          L"Shortcut");
+        addRow(RowKind::Action,  IconId::Pause, ids_.togglePause, 0, -1, true,  L"暂停猫猫",        L"Pause Cat");
+        addRow(RowKind::Action,  IconId::Exit,  ids_.exitApp,     1, -1, true,  L"退出",            L"Exit");
 
         y += PAD_V;
         mainCardH_ = y - oy;
     }
 
-    void buildSubLayout(int subIdx, bool isEnglish) {
+    void buildSubLayout(int subIdx, const State& st) {
+        const bool isEnglish = st.isEnglish;
         subItems_.clear();
         subDividers_.clear();
 
@@ -986,6 +1191,36 @@ private:
             return;
         }
 
+        if (subIdx == 8) { // Pause Shortcut (read-only status row + Change Shortcut + Reset to Default)
+            const std::wstring status = hotkeyCurrentText(st);
+            const std::wstring warning = st.pauseHotkeyActive ? std::wstring() : hotkeyInactiveText(st);
+            const wchar_t* editZh  = L"修改快捷键…";
+            const wchar_t* editEn  = L"Change Shortcut…";
+            const wchar_t* resetZh = L"恢复默认";
+            const wchar_t* resetEn = L"Reset to Default";
+            const wchar_t* editLbl  = isEnglish ? editEn : editZh;
+            const wchar_t* resetLbl = isEnglish ? resetEn : resetZh;
+            double maxW = std::max({measureTextDip(status.c_str()),
+                                    warning.empty() ? 0.0 : measureTextDip(warning.c_str()),
+                                    measureTextDip(editLbl),
+                                    measureTextDip(resetLbl)});
+            double wDip = std::max(isEnglish ? 196.0 : 174.0,
+                                   maxW + 28.0 + 10.0 + PAD_H * 2.0 + 6.0);
+            double itemX = ox + PAD_H;
+            double itemW = wDip - PAD_H * 2.0;
+            double statusH = st.pauseHotkeyActive ? ROW_H : (ROW_H + 16.0);
+            subItems_.push_back({itemX, y, itemW, statusH, RowKind::Status, IconId::None, 0, 0, 8, false, L"", L""});
+            y += statusH;
+            subDividers_.push_back(y + 4.0);
+            y += 9.0;
+            subItems_.push_back({itemX, y, itemW, ROW_H, RowKind::Action, IconId::None, ids_.hotkeyEdit, 1, 8, false, editZh, editEn});
+            y += ROW_H;
+            subItems_.push_back({itemX, y, itemW, ROW_H, RowKind::Action, IconId::None, ids_.hotkeyReset, 2, 8, true, resetZh, resetEn});
+            y += ROW_H;
+            finishSub(wDip);
+            return;
+        }
+
         struct SubOpt { UINT cmdId; int val; const wchar_t* zh; const wchar_t* en; };
         std::vector<SubOpt> opts;
         double wDip = 148.0;
@@ -1074,7 +1309,7 @@ private:
 
         State st = getState_ ? getState_() : State{};
         openSubIdx_ = subIdx;
-        buildSubLayout(subIdx, st.isEnglish);
+        buildSubLayout(subIdx, st);
 
         int physW = std::max(64, static_cast<int>(std::lround((subCardW_ + padDip_ * 2.0) * dpi_)));
         int physH = std::max(64, static_cast<int>(std::lround((subCardH_ + padDip_ * 2.0) * dpi_)));
@@ -1141,6 +1376,51 @@ private:
                 UpdateWindow(subSurf_.hwnd);
             }
         }
+    }
+
+    static std::wstring hotkeyDisplayText(const State& st) {
+        return st.pauseHotkey.empty() ? std::wstring(L"Alt+Q") : st.pauseHotkey;
+    }
+
+    static std::wstring hotkeyCurrentText(const State& st) {
+        std::wstring title = st.isEnglish ? L"Current: " : L"现在：";
+        return title + hotkeyDisplayText(st);
+    }
+
+    static std::wstring hotkeyInactiveText(const State& st) {
+        return st.isEnglish ? L"Shortcut inactive — it may be taken by an app."
+                            : L"快捷键未生效，可能被占用";
+    }
+
+    HFONT createMenuFont() const {
+        return CreateFontW(
+            -static_cast<int>(std::lround(12.2 * dpi_)), 0, 0, 0, FW_NORMAL,
+            FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+    }
+
+    // Measure menu text in DIP using the exact same font as drawTextAA. Falls back to a temporary
+    // DC/font before createSharedResources() runs (layout building happens before window creation).
+    double measureTextDip(const wchar_t* text) const {
+        if (!text || !text[0]) return 0.0;
+        int len = static_cast<int>(std::wcslen(text));
+        if (textDC_ && fontMenu_) {
+            HGDIOBJ old = SelectObject(textDC_, fontMenu_);
+            SIZE sz{};
+            BOOL ok = GetTextExtentPoint32W(textDC_, text, len, &sz);
+            SelectObject(textDC_, old);
+            if (ok) return static_cast<double>(sz.cx) / dpi_;
+        }
+        HDC dc = CreateCompatibleDC(nullptr);
+        if (!dc) return 0.0;
+        HFONT font = createMenuFont();
+        HGDIOBJ old = font ? SelectObject(dc, font) : nullptr;
+        SIZE sz{};
+        BOOL ok = GetTextExtentPoint32W(dc, text, len, &sz);
+        if (old) SelectObject(dc, old);
+        if (font) DeleteObject(font);
+        DeleteDC(dc);
+        return ok ? static_cast<double>(sz.cx) / dpi_ : 0.0;
     }
 
     bool createSharedResources(HWND themeHwnd) {
@@ -1546,6 +1826,7 @@ private:
         const RGBA colHover   = darkTheme_ ? RGBA::fromFloatAlpha(255, 255, 255, 0.068): RGBA::fromFloatAlpha(0, 0, 0, 0.045);
         const RGBA colPress   = darkTheme_ ? RGBA::fromFloatAlpha(255, 255, 255, 0.105): RGBA::fromFloatAlpha(0, 0, 0, 0.075);
         const RGBA colDiv     = darkTheme_ ? RGBA::fromFloatAlpha(255, 255, 255, 0.08) : RGBA::fromFloatAlpha(0, 0, 0, 0.075);
+        const RGBA colHint    = darkTheme_ ? RGBA::fromFloatAlpha(224, 228, 234, 0.66) : RGBA::fromFloatAlpha(76, 80, 88, 0.68);
 
         // 1px Fluent full-width horizontal separators
         for (double dy : divs) {
@@ -1566,6 +1847,20 @@ private:
             if (it.kind == RowKind::Header) {
                 const wchar_t* hdr = st.isEnglish ? it.labelEn : it.labelZh;
                 drawTextAA(sf, hdr, it.x + 12.0, it.y + 1.0, it.w - 20.0, it.h, colHeader, DT_LEFT, fontHeader_);
+                continue;
+            }
+            if (it.kind == RowKind::Status) {
+                // Read-only status line (non-clickable, no hover highlight, no icon).
+                std::wstring status = hotkeyCurrentText(st);
+                const double tx = it.x + gutterW;
+                const double tw = it.w - gutterW - 10.0;
+                if (!st.pauseHotkeyActive && it.h > ROW_H + 1.0) {
+                    drawTextAA(sf, status.c_str(), tx, it.y, tw, it.h * 0.52, colHint, DT_LEFT);
+                    std::wstring warning = hotkeyInactiveText(st);
+                    drawTextAA(sf, warning.c_str(), tx, it.y + it.h * 0.48, tw, it.h * 0.52, colHint, DT_LEFT);
+                } else {
+                    drawTextAA(sf, status.c_str(), tx, it.y, tw, it.h, colHint, DT_LEFT);
+                }
                 continue;
             }
             if (it.kind == RowKind::Slider) {
@@ -1667,10 +1962,216 @@ private:
                 lbl = dynBuf;
             }
             double rightPad = (it.kind == RowKind::Submenu) ? 24.0 : 10.0;
+            if (!isSub && it.kind == RowKind::Action && it.val == 0) {
+                // Main pause/resume row: right-aligned current shortcut hint, label keeps its full width.
+                std::wstring hkText = hotkeyDisplayText(st);
+                double hkReserve = measureTextDip(hkText.c_str()) + 14.0;
+                double labelW = std::max(0.0, it.w - gutterW - rightPad - hkReserve);
+                drawTextAA(sf, lbl, it.x + gutterW, it.y, labelW, it.h, colText, DT_LEFT);
+                drawTextAA(sf, hkText.c_str(), it.x + gutterW, it.y, it.w - gutterW - rightPad, it.h, colHint, DT_RIGHT);
+                continue;
+            }
             drawTextAA(sf, lbl, it.x + gutterW, it.y, it.w - gutterW - rightPad, it.h, colText, DT_LEFT);
         }
 
         c.restore();
+    }
+
+    void buildRecordingLayout(const State& st) {
+        const bool en = st.isEnglish;
+        const wchar_t* title  = en ? L"Set Shortcut" : L"设置快捷键";
+        const wchar_t* prompt = en ? L"Press a new shortcut…" : L"请按新快捷键…";
+        const wchar_t* rules  = en ? L"Use Ctrl/Alt/Shift; F1–F24 can be used alone"
+                                   : L"要带 Ctrl/Alt/Shift；F1–F24 可单用";
+        const wchar_t* cancel = en ? L"Esc to cancel" : L"Esc 取消";
+        const wchar_t* invalid = en ? kInvalidEn : kInvalidZh;
+        const wchar_t* taken   = en ? kTakenEn : kTakenZh;
+        std::wstring cur = hotkeyCurrentText(st);
+        double bodyMax = 0.0;
+        bodyMax = std::max(bodyMax, measureTextDip(cur.c_str()));
+        bodyMax = std::max(bodyMax, measureTextDip(prompt));
+        bodyMax = std::max(bodyMax, measureTextDip(rules));
+        bodyMax = std::max(bodyMax, measureTextDip(cancel));
+        bodyMax = std::max(bodyMax, measureTextDip(invalid));
+        bodyMax = std::max(bodyMax, measureTextDip(taken));
+        if (!recordingError_.empty()) bodyMax = std::max(bodyMax, measureTextDip(recordingError_.c_str()));
+        double titleW = measureTextDip(title);
+        recordCardW_ = std::max(en ? 286.0 : 252.0,
+                                std::max(bodyMax + 28.0 + 6.0, titleW + 37.0 + 6.0));
+        recordCardH_ = 14.0 + 26.0 + 22.0 + 4.0 + 26.0 + 22.0 + 2.0 + 22.0 + 12.0 + 22.0 + 12.0;
+    }
+
+    void renderRecordingSurface(Surface& sf, const State& st) {
+        if (!sf.bits) return;
+        std::memset(sf.bits, 0, static_cast<size_t>(sf.physW) * sf.physH * 4);
+        auto& c = sf.canvas;
+        c.resetState();
+        c.save();
+        c.scale(dpi_, dpi_);
+        const double cx = padDip_, cy = padDip_;
+        const double cardW = recordCardW_;
+        const double cardH = recordCardH_;
+        if (!useNativeAcrylic_) {
+            for (int s = 4; s >= 1; --s) {
+                double spread = s * 2.0;
+                double dy = s * 1.0;
+                double alpha = (darkTheme_ ? 0.11 : 0.045) * (5.0 - s) / 4.0;
+                c.setFillStyle(RGBA::fromFloatAlpha(0, 0, 0, alpha));
+                traceRoundRect(c, cx - spread * 0.5, cy + dy - spread * 0.15, cardW + spread, cardH + spread * 0.7, CARD_R + spread * 0.25);
+                c.fill();
+            }
+            traceRoundRect(c, cx, cy, cardW, cardH, CARD_R);
+            c.setFillStyle(darkTheme_ ? RGBA::fromFloatAlpha(38, 39, 42, 0.93)
+                                      : RGBA::fromFloatAlpha(249, 249, 251, 0.94));
+            c.fill();
+            traceRoundRect(c, cx + 0.5, cy + 0.5, cardW - 1.0, cardH - 1.0, CARD_R - 0.5);
+            c.setStrokeStyle(darkTheme_ ? RGBA::fromFloatAlpha(255, 255, 255, 0.085)
+                                        : RGBA::fromFloatAlpha(0, 0, 0, 0.085));
+            c.setLineWidth(1.0);
+            c.stroke();
+        }
+
+        const bool en = st.isEnglish;
+        const wchar_t* title  = en ? L"Set Shortcut" : L"设置快捷键";
+        const wchar_t* prompt = en ? L"Press a new shortcut…" : L"请按新快捷键…";
+        const wchar_t* rules  = en ? L"Use Ctrl/Alt/Shift; F1–F24 can be used alone"
+                                   : L"要带 Ctrl/Alt/Shift；F1–F24 可单用";
+        const wchar_t* cancel = en ? L"Esc to cancel" : L"Esc 取消";
+        const RGBA colText    = darkTheme_ ? RGBA::fromFloatAlpha(246, 246, 248, 0.96) : RGBA::fromFloatAlpha(24, 24, 27, 0.94);
+        const RGBA colHint    = darkTheme_ ? RGBA::fromFloatAlpha(224, 228, 234, 0.66) : RGBA::fromFloatAlpha(76, 80, 88, 0.68);
+        const RGBA colDiv     = darkTheme_ ? RGBA::fromFloatAlpha(255, 255, 255, 0.08) : RGBA::fromFloatAlpha(0, 0, 0, 0.075);
+        const RGBA colAccent  = darkTheme_ ? RGBA::fromHex(0x60CDFF) : RGBA::fromHex(0x0067C0);
+        const RGBA colError   = darkTheme_ ? RGBA::fromHex(0xFF99A4) : RGBA::fromHex(0xC42B1C);
+
+        double y = cy + 14.0;
+        double titleY = y; y += 26.0;
+        double currentY = y; y += 22.0;
+        y += 4.0;
+        double promptY = y; y += 26.0;
+        double errorY = y; y += 22.0;
+        y += 2.0;
+        double rulesY = y; y += 22.0;
+        double divY = y + 4.0; y += 12.0;
+        double cancelY = y;
+
+        traceRoundRect(c, cx + 14.0, titleY + 5.0, 3.0, 16.0, 1.5);
+        c.setFillStyle(colAccent);
+        c.fill();
+        drawTextAA(sf, title, cx + 23.0, titleY, cardW - 37.0, 26.0, colText, DT_LEFT);
+
+        std::wstring cur = hotkeyCurrentText(st);
+        drawTextAA(sf, cur.c_str(), cx + 14.0, currentY, cardW - 28.0, 22.0, colHint, DT_LEFT);
+        drawTextAA(sf, prompt, cx + 14.0, promptY, cardW - 28.0, 26.0, colText, DT_LEFT);
+        if (!recordingError_.empty()) {
+            drawTextAA(sf, recordingError_.c_str(), cx + 14.0, errorY, cardW - 28.0, 22.0, colError, DT_LEFT);
+        }
+        drawTextAA(sf, rules, cx + 14.0, rulesY, cardW - 28.0, 22.0, colHint, DT_LEFT);
+
+        c.setFillStyle(colDiv);
+        c.beginPath();
+        c.moveTo(cx + 1.0, divY);
+        c.lineTo(cx + cardW - 1.0, divY);
+        c.lineTo(cx + cardW - 1.0, divY + 0.9);
+        c.lineTo(cx + 1.0, divY + 0.9);
+        c.closePath();
+        c.fill();
+
+        drawTextAA(sf, cancel, cx + 14.0, cancelY, cardW - 28.0, 22.0, colHint, DT_LEFT);
+        c.restore();
+    }
+
+    void computeCardPlacement(double cardW, double cardH, int& outWinX, int& outWinY,
+                              int& outPhysW, int& outPhysH) const {
+        int cardPhysW = static_cast<int>(std::lround(cardW * dpi_));
+        int cardPhysH = static_cast<int>(std::lround(cardH * dpi_));
+        int padPhys   = static_cast<int>(std::lround(padDip_ * dpi_));
+        int margin = static_cast<int>(std::lround(8.0 * dpi_));
+        int cardLeft = anchorPt_.x - cardPhysW / 2;
+        cardLeft = std::clamp(cardLeft, static_cast<int>(workRect_.left) + margin,
+                              std::max(static_cast<int>(workRect_.left) + margin,
+                                       static_cast<int>(workRect_.right) - cardPhysW - margin));
+        int cardTop = anchorPt_.y - cardPhysH - static_cast<int>(std::lround(8.0 * dpi_));
+        if (cardTop < workRect_.top + margin) {
+            cardTop = static_cast<int>(workRect_.bottom) - cardPhysH - margin;
+        }
+        if (cardTop < workRect_.top + margin) {
+            cardTop = static_cast<int>(workRect_.top) + margin;
+        }
+        if (cardTop + cardPhysH > workRect_.bottom - margin) {
+            cardTop = std::max(static_cast<int>(workRect_.top) + margin,
+                               static_cast<int>(workRect_.bottom) - cardPhysH - margin);
+        }
+        outPhysW = std::max(64, static_cast<int>(std::lround((cardW + padDip_ * 2.0) * dpi_)));
+        outPhysH = std::max(64, static_cast<int>(std::lround((cardH + padDip_ * 2.0) * dpi_)));
+        outWinX = cardLeft - padPhys;
+        outWinY = cardTop - padPhys;
+    }
+
+    bool resizeMainSurfaceTo(double cardW, double cardH) {
+        if (!mainSurf_.hwnd) return false;
+        int winX = 0, winY = 0, physW = 0, physH = 0;
+        computeCardPlacement(cardW, cardH, winX, winY, physW, physH);
+        mainSurf_.winX = winX;
+        mainSurf_.winY = winY;
+        if (useNativeAcrylic_) {
+            SetWindowPos(mainSurf_.hwnd, nullptr, winX, winY, physW, physH,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        return createSurfaceBuffers(mainSurf_, physW, physH);
+    }
+
+    void beginHotkeyRecording() {
+        if (recording_ || !isOpen()) return;
+        if (hotkeyCb_.onBegin) hotkeyCb_.onBegin();
+        closeSubmenu();
+        openSubIdx_ = -1;
+        mainHover_ = -1;
+        mainPressed_ = -1;
+        mainTrackingLeave_ = false;
+        recording_ = true;
+        recordingError_.clear();
+        State st = getState_ ? getState_() : State{};
+        buildRecordingLayout(st);
+        if (!resizeMainSurfaceTo(recordCardW_, recordCardH_)) {
+            close();
+            return;
+        }
+        renderRecordingAndPresent();
+        if (showVisible_ && mainSurf_.hwnd) {
+            if (!IsWindowVisible(mainSurf_.hwnd)) ShowWindow(mainSurf_.hwnd, SW_SHOW);
+            SetForegroundWindow(mainSurf_.hwnd);
+            SetFocus(mainSurf_.hwnd);
+            if (useNativeAcrylic_) {
+                InvalidateRect(mainSurf_.hwnd, nullptr, FALSE);
+                UpdateWindow(mainSurf_.hwnd);
+            }
+        }
+    }
+
+    void refreshRecordingLayout() {
+        if (!recording_ || !mainSurf_.hwnd) return;
+        State st = getState_ ? getState_() : State{};
+        buildRecordingLayout(st);
+        int wantW = std::max(64, static_cast<int>(std::lround((recordCardW_ + padDip_ * 2.0) * dpi_)));
+        int wantH = std::max(64, static_cast<int>(std::lround((recordCardH_ + padDip_ * 2.0) * dpi_)));
+        if (wantW != mainSurf_.physW || wantH != mainSurf_.physH) {
+            if (!resizeMainSurfaceTo(recordCardW_, recordCardH_)) {
+                close();
+                return;
+            }
+        }
+        renderRecordingAndPresent();
+        if (showVisible_ && useNativeAcrylic_ && mainSurf_.hwnd) {
+            InvalidateRect(mainSurf_.hwnd, nullptr, FALSE);
+            UpdateWindow(mainSurf_.hwnd);
+        }
+    }
+
+    void renderRecordingAndPresent() {
+        if (!mainSurf_.hwnd || !mainSurf_.bits || !getState_) return;
+        State st = getState_();
+        renderRecordingSurface(mainSurf_, st);
+        presentSurface(mainSurf_);
     }
 
     void presentSurface(Surface& sf) {
@@ -1708,18 +2209,23 @@ private:
     ActionCallback onAction_;
     OpacityCallback onOpacity_;
     FollowSpeedCallback onFollowSpeed_;
+    HotkeyCallbacks hotkeyCb_;
     RECT workRect_{};
+    POINT anchorPt_{};
     bool excludeCapture_ = false;
     bool useNativeAcrylic_ = false;
     bool showVisible_ = true;
     bool subDraggingSlider_ = false;
     bool opacityDirty_ = false;
     bool followSpeedDirty_ = false;
+    bool recording_ = false;
+    std::wstring recordingError_;
 
     double dpi_ = 1.0;
     double padDip_ = 0.0;
     double mainCardW_ = 212.0, mainCardH_ = 400.0;
     double subCardW_  = 148.0, subCardH_  = 130.0;
+    double recordCardW_ = 252.0, recordCardH_ = 184.0;
     bool darkTheme_ = true;
 
     Surface mainSurf_;
